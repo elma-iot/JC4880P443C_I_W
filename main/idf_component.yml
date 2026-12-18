@@ -1,0 +1,15 @@
+## Use the tested ESP-IDF 5.5.4 component versions for the revision 1.x board.
+dependencies:
+  espressif/esp_wifi_remote: "1.5.1"
+  espressif/esp_hosted:
+    path: "../managed_components/espressif__esp_hosted"
+  # Audio codec 2.6+ requires ESP32-P4 revision 3.0 or later.
+  espressif/esp_audio_codec: "2.5.0"
+  espressif/esp-brookesia: "0.4.*"
+  espressif/avi_player: "2.0.0"
+  espressif/libjpeg-turbo: "3.1.1~1"
+  espressif/led_strip: "*"
+  espressif/esp_lcd_st7701: "*"
+  espressif/adc_battery_estimation: "0.2.1"
+  espressif/esp_lvgl_port: "2.7.2"
+  espressif/esp_lcd_touch_gt911: "1.2.0~2"

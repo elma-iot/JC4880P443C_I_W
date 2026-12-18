@@ -1,0 +1,197 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "ELMA-IoT: Build P4",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "build"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "ELMA-IoT: Menuconfig P4",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "menuconfig"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Flash P4",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "-p",
+        "${input:portP4}",
+        "flash"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Monitor P4",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "-p",
+        "${input:portP4}",
+        "monitor"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Flash and monitor P4",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "-p",
+        "${input:portP4}",
+        "flash",
+        "monitor"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Build C6",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "build"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/coprocessor_c6"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Menuconfig C6",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "menuconfig"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/coprocessor_c6"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Flash C6",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "-p",
+        "${input:portC6}",
+        "flash"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/coprocessor_c6"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Monitor C6",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "-p",
+        "${input:portC6}",
+        "monitor"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/coprocessor_c6"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Flash and monitor C6",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "${env:IDF_PATH}/tools/idf.py",
+        "-p",
+        "${input:portC6}",
+        "flash",
+        "monitor"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/coprocessor_c6"
+      },
+      "problemMatcher": [
+        "$gcc"
+      ]
+    },
+    {
+      "label": "ELMA-IoT: Joypad layout",
+      "type": "process",
+      "command": "python",
+      "args": [
+        "tools/joypad_layout/server.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "portP4",
+      "type": "promptString",
+      "description": "Serial port for ESP32-P4"
+    },
+    {
+      "id": "portC6",
+      "type": "promptString",
+      "description": "Serial port for ESP32-C6"
+    }
+  ]
+}

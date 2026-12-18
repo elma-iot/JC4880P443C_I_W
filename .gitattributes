@@ -1,0 +1,14 @@
+* text=auto
+*.bin binary
+*.a binary
+*.glb binary
+*.max binary
+*.stl binary
+*.step -text
+*.stp -text
+*.m3d binary
+*.f3d binary
+*.3mf binary
+*.par binary
+*.ps1 text eol=crlf
+*.sh text eol=lf

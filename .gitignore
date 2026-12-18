@@ -1,0 +1,24 @@
+# ESP-IDF output, local dependencies and release packages
+build/
+/build-*/
+/coprocessor_c6/build-*/
+sdkconfig.old
+/dependencies.lock
+/release/
+/spiffs/
+*.log
+!managed_components/espressif__libjpeg-turbo/libjpeg-turbo/doc/change.log
+*.pyc
+__pycache__/
+.venv/
+.env
+.vscode/*
+!.vscode/extensions.json
+!.vscode/tasks.json
+third_party/retro-go-upstream/
+third_party/bluepad32/.git.embedded/
+# Device backups and local diagnostics
+/original-*.bin
+/com[0-9]*.txt
+/tmp_*.txt
+sdkconfig.media

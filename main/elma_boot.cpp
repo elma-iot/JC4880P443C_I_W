@@ -68,12 +68,12 @@ bool unpack(Workspace &work, const Frame &frame)
 }
 } // namespace
 
-void play_elma_boot()
+void play_elma_boot(int brightness_percent)
 {
     auto *work = static_cast<Workspace *>(heap_caps_malloc(sizeof(Workspace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!work) {
         ESP_LOGW(kTag, "Skipping startup animation (PSRAM unavailable)");
-        bsp_display_backlight_on();
+        bsp_display_brightness_set(brightness_percent);
         return;
     }
 
@@ -114,12 +114,12 @@ void play_elma_boot()
         if (!unpack(*work, frame)) break;
         lv_obj_invalidate(logo);
         lv_refr_now(nullptr);
-        if (i == 0) bsp_display_backlight_on();
+        if (i == 0) bsp_display_brightness_set(brightness_percent);
         ++rendered;
         complete = (i + 1 == kFrames && offset == kLength);
     }
 
-    if (!rendered) bsp_display_backlight_on();
+    if (!rendered) bsp_display_brightness_set(brightness_percent);
     if (!complete) ESP_LOGW(kTag, "Incomplete startup animation");
     ESP_LOGI(kTag, "MIE startup: %u/%u frames in %ld ms", rendered, kFrames,
              static_cast<long>((esp_timer_get_time() - start) / 1000));

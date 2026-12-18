@@ -2,6 +2,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -64,6 +65,7 @@ static constexpr const char *kNvsKeySystemAudioVolume = "sys_volume";
 static constexpr const char *kNvsKeyTapSound = "tap_sound";
 static constexpr const char *kNvsKeyHapticGpio = "haptic_gpio";
 static constexpr const char *kNvsKeyHapticLevel = "haptic_lvl";
+static constexpr const char *kNvsKeyDisplayBrightness = "brightness";
 static constexpr const char *kNvsKeyDisplayOrientation = "disp_rot";
 static constexpr const char *kNvsKeyDisplayOrientationPending = "disp_rot_pend";
 static constexpr const char *kNvsKeyDisplayOrientationPrevious = "disp_rot_prev";
@@ -2971,7 +2973,10 @@ extern "C" void app_main(void)
     cfg.lvgl_port_cfg.task_affinity = 0;
     lv_display_t *display = bsp_display_start_with_config(&cfg);
     ESP_ERROR_CHECK(display != nullptr ? ESP_OK : ESP_ERR_INVALID_STATE);
-    play_elma_boot();
+    // Match the Settings slider and its initial value to avoid a full-brightness flash.
+    int32_t brightness = 20;
+    (void)load_nvs_i32(kNvsKeyDisplayBrightness, brightness);
+    play_elma_boot(std::clamp<int32_t>(brightness, 20, 100));
 
     bsp_display_lock(0);
 

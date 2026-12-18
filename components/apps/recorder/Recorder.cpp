@@ -112,12 +112,22 @@ bool RecorderApp::back()
 
 bool RecorderApp::close()
 {
-    stopPlayback();
-    waitForPlaybackTaskStop();
-    stopRecording();
-    waitForRecordTaskStop();
-    audio_player_stop();
-    bsp_extra_codec_dev_stop();
+    xSemaphoreTake(_stateMutex, portMAX_DELAY);
+    const bool playback = _playbackActive || (_playbackTaskHandle != nullptr);
+    const bool recording = _recordingActive || (_recordTaskHandle != nullptr) || _stopRequested;
+    xSemaphoreGive(_stateMutex);
+
+    if (playback) {
+        stopPlayback();
+        waitForPlaybackTaskStop();
+    }
+    if (recording) {
+        stopRecording();
+        waitForRecordTaskStop();
+    }
+    if (playback || recording) {
+        bsp_extra_codec_dev_stop();
+    }
 
     if (_uiTimer != nullptr) {
         lv_timer_del(_uiTimer);

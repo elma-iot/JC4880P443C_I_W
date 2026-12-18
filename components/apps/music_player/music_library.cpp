@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <memory>
 #include <new>
 #include <string>
 #include <sys/stat.h>
@@ -102,6 +103,8 @@ constexpr const char *kPlaylistMagic = "JC4880_PLAYLIST_V2";
 constexpr const char *kIndexMagic = "JC4880_SD_INDEX_V2";
 constexpr const char *kFolderPlaylistMagic = "JC4880_FOLDER_PLAYLIST_V2";
 constexpr const char *kExternalIndexFileName = ".index";
+// These readers also run during app launch on the smaller LVGL and serial stacks.
+constexpr size_t kMetadataLineBytes = 2048;
 constexpr const char *kDownloadDir = "/sdcard/Downloads/Music";
 
 struct LibrarySignature {
@@ -312,11 +315,8 @@ bool ensure_root_available(music_library_storage_root_t root, bool allowMount)
         return is_path_directory(kSpiffsRoot);
     }
 
-    if (allowMount && !app_storage_ensure_sdcard_available()) {
-        return false;
-    }
-
-    return app_storage_is_sdcard_mounted() && is_path_directory(kSdRoot);
+    const bool sdAvailable = allowMount ? app_storage_ensure_sdcard_available() : app_storage_is_sdcard_mounted();
+    return sdAvailable && is_path_directory(kSdRoot);
 }
 
 bool is_supported_extension(const MusicString &path)
@@ -583,18 +583,18 @@ bool load_playlist_file(const char *filePath, uint32_t *currentIndex, bool *shuf
         return false;
     }
 
-    char line[2048] = {};
-    if (std::fgets(line, sizeof(line), file) == nullptr) {
+    std::unique_ptr<char[]> line(new (std::nothrow) char[kMetadataLineBytes]);
+    if (!line || std::fgets(line.get(), kMetadataLineBytes, file) == nullptr) {
         std::fclose(file);
         return false;
     }
-    if (trim_ascii_whitespace(line) != kPlaylistMagic) {
+    if (trim_ascii_whitespace(line.get()) != kPlaylistMagic) {
         std::fclose(file);
         return false;
     }
 
-    while (std::fgets(line, sizeof(line), file) != nullptr) {
-        const MusicString entryLine = trim_ascii_whitespace(line);
+    while (std::fgets(line.get(), kMetadataLineBytes, file) != nullptr) {
+        const MusicString entryLine = trim_ascii_whitespace(line.get());
         if (entryLine.empty()) {
             continue;
         }
@@ -746,26 +746,26 @@ bool load_track_file(const char *filePath, const char *magic, PsramVector<TrackI
         return false;
     }
 
-    char line[2048] = {};
-    if (std::fgets(line, sizeof(line), file) == nullptr) {
+    std::unique_ptr<char[]> line(new (std::nothrow) char[kMetadataLineBytes]);
+    if (!line || std::fgets(line.get(), kMetadataLineBytes, file) == nullptr) {
         std::fclose(file);
         return false;
     }
-    if (trim_ascii_whitespace(line) != magic) {
+    if (trim_ascii_whitespace(line.get()) != magic) {
         std::fclose(file);
         return false;
     }
 
     if (signature != nullptr) {
-        if ((std::fgets(line, sizeof(line), file) == nullptr) ||
-            !parse_signature_line(trim_ascii_whitespace(line), *signature)) {
+        if ((std::fgets(line.get(), kMetadataLineBytes, file) == nullptr) ||
+            !parse_signature_line(trim_ascii_whitespace(line.get()), *signature)) {
             std::fclose(file);
             return false;
         }
     }
 
-    while (std::fgets(line, sizeof(line), file) != nullptr) {
-        const MusicString entryLine = trim_ascii_whitespace(line);
+    while (std::fgets(line.get(), kMetadataLineBytes, file) != nullptr) {
+        const MusicString entryLine = trim_ascii_whitespace(line.get());
         if (entryLine.empty()) {
             continue;
         }
@@ -841,9 +841,13 @@ bool load_external_index_tracks_for_directory(const MusicString &directoryPath, 
         return false;
     }
 
-    char line[2048] = {};
-    while (std::fgets(line, sizeof(line), file) != nullptr) {
-        const MusicString entryLine = trim_ascii_whitespace(line);
+    std::unique_ptr<char[]> line(new (std::nothrow) char[kMetadataLineBytes]);
+    if (!line) {
+        std::fclose(file);
+        return false;
+    }
+    while (std::fgets(line.get(), kMetadataLineBytes, file) != nullptr) {
+        const MusicString entryLine = trim_ascii_whitespace(line.get());
         if (entryLine.empty()) {
             continue;
         }

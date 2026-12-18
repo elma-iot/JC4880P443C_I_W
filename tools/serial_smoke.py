@@ -43,7 +43,7 @@ def main():
     failed = [command for command, reply in checks.items() if reply not in log]
     if not frames or int(frames[1]) != 66 or not 2100 <= int(frames[2]) < 2500:
         failed.append("animation")
-    if not apps or log.count(b"setup done") != 1 or b"ELMA_IoT_JC4880P443C_I_W" not in log:
+    if not apps or log.count(b"setup done, first screen=home") != 1 or b"ELMA_IoT_JC4880P443C_I_W" not in log:
         failed.append("launcher")
     if args.wifi and b"sta ip:" not in log.lower():
         failed.append("Wi-Fi")

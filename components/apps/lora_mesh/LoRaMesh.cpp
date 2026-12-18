@@ -4254,9 +4254,11 @@ struct LoRaMeshApp::Impl {
         return pin_value_for_role(stored_state.settings, role) >= 0;
     }
 
-    void start_startup_task()
+    // Hold mutex until the task handle has been published. On the other core
+    // a fast exit could otherwise clear it before task creation returns.
+    void start_startup_task_locked()
     {
-        if (startup_task != nullptr) {
+        if (!stored_state.settings.radio_enabled || (startup_task != nullptr)) {
             return;
         }
 
@@ -4360,7 +4362,7 @@ struct LoRaMeshApp::Impl {
                     impl->trace_event_locked("Settings requested background self-test");
                     start_self_test = true;
                 } else if (radio_enabled) {
-                    impl->start_startup_task();
+                    impl->start_startup_task_locked();
                 } else {
                     impl->status_text = "Device disabled. Please enable radio in Device Settings.";
                 }
@@ -4375,7 +4377,9 @@ struct LoRaMeshApp::Impl {
                     impl->start_self_test_task_from_worker();
                 }
 
-                if (request_refresh) {
+                // close() owns the display lock while waiting for this worker.
+                // Only request a refresh once the worker handle is cleared.
+                if (request_refresh && !repeat) {
                     bsp_display_lock(0);
                     (void)lv_async_call(&Impl::refresh_ui_async, impl);
                     bsp_display_unlock();
@@ -4455,7 +4459,7 @@ struct LoRaMeshApp::Impl {
     static void refresh_ui_async(void *context)
     {
         auto *impl = static_cast<Impl *>(context);
-        if (impl != nullptr) {
+        if ((impl != nullptr) && (impl->root != nullptr) && !impl->ui_paused) {
             impl->refresh_ui();
         }
     }
@@ -8579,10 +8583,10 @@ struct LoRaMeshApp::Impl {
     {
         auto *impl = static_cast<Impl *>(timer->user_data);
         if (impl != nullptr) {
-            if (!impl->startup_started && !impl->self_test_running && (impl->settings_apply_task == nullptr)) {
-                impl->start_startup_task();
-            }
             impl->lock();
+            if (!impl->startup_started && !impl->self_test_running && (impl->settings_apply_task == nullptr)) {
+                impl->start_startup_task_locked();
+            }
             if (impl->pending_self_test_on_next_open && impl->startup_complete && impl->startup_ok && !impl->self_test_running) {
                 impl->pending_self_test_on_next_open = false;
                 impl->trace_event_locked(impl->pending_self_test_allow_uart_autodetect
@@ -9243,9 +9247,11 @@ bool LoRaMeshApp::run()
         lv_timer_del(_impl->ui_timer);
     }
     _impl->ui_timer = lv_timer_create(Impl::on_ui_timer, kUiTickMs, _impl);
+    _impl->lock();
     if (radio_enabled && !_impl->radio_ready && (_impl->startup_task == nullptr)) {
-        _impl->start_startup_task();
+        _impl->start_startup_task_locked();
     }
+    _impl->unlock();
     return ui_ok && (_impl->ui_timer != nullptr);
 }
 
@@ -9265,7 +9271,7 @@ bool LoRaMeshApp::startBackgroundIfEnabled()
     const bool should_start = _impl->stored_state.settings.radio_enabled && !_impl->radio_ready && (_impl->startup_task == nullptr);
     if (should_start) {
         _impl->trace_event_locked("Boot requested background LoRa startup");
-        _impl->start_startup_task();
+        _impl->start_startup_task_locked();
     }
     _impl->unlock();
     return should_start;
@@ -9469,12 +9475,11 @@ bool LoRaMeshApp::close()
     _impl->request_self_test_stop_locked("app closing");
     if (!keep_background_running) {
         _impl->history_write_stop = true;
+        if (_impl->history_write_task != nullptr) {
+            xTaskNotifyGive(_impl->history_write_task);
+        }
     }
-    TaskHandle_t history_write_task = _impl->history_write_task;
     _impl->unlock();
-    if (!keep_background_running && (history_write_task != nullptr)) {
-        xTaskNotifyGive(history_write_task);
-    }
     if (!keep_background_running) {
         _impl->rx_task_stop = true;
         while (_impl->rx_task != nullptr) {
@@ -9501,7 +9506,11 @@ bool LoRaMeshApp::close()
 
     _impl->lock();
     if (!keep_background_running) {
-        _impl->deinit_radio_locked();
+        // A disabled radio does not own its saved GPIOs.
+        if (_impl->radio_ready || _impl->uart_ready || _impl->spi_bus_ready ||
+            (_impl->spi != nullptr) || (_impl->suspended_neopixel_gpio >= 0)) {
+            _impl->deinit_radio_locked();
+        }
         _impl->conversation.clear();
         _impl->log_text.clear();
         _impl->conversation_dirty = true;

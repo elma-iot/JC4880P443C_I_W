@@ -928,7 +928,10 @@ bool SegaEmulator::close()
 bool SegaEmulator::cleanResource()
 {
     stopEmulation();
-    bsp_extra_codec_deinit();
+    // Only starting a ROM allocates the runtime and uses the shared codec.
+    if (_emulatorBuffer != nullptr) {
+        bsp_extra_codec_deinit();
+    }
     releaseRuntimeResources();
     return true;
 }

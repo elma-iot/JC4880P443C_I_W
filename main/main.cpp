@@ -40,6 +40,7 @@
 #endif
 
 #include "sdmmc_cmd.h"
+#include "driver/sdmmc_host.h"
 
 #include "esp_brookesia.hpp"
 #include "app_examples/phone/squareline/src/phone_app_squareline.hpp"
@@ -53,8 +54,9 @@
 #include "web_server/WebServerService.hpp"
  
 static const char *TAG = "main";
-static constexpr TickType_t kSdcardMountRetryPeriod = pdMS_TO_TICKS(2000);
-static constexpr uint32_t kSerialCommandTaskStack = 6144;
+static constexpr int64_t kSdcardMountRetryUs = 2000000;
+static constexpr int64_t kSdcardHealthIntervalUs = 1000000;
+static constexpr uint32_t kSerialCommandTaskStack = 10240;
 static constexpr uint32_t kCrashReportUploadTaskStack = 6144;
 static constexpr const char *kNvsStorageNamespace = "storage";
 static constexpr const char *kNvsKeyOtaPendingVersion = "ota_ver";
@@ -155,7 +157,8 @@ struct DisplayRotationBootState {
 
 static SemaphoreHandle_t s_sdcardMutex = nullptr;
 static bool s_sdcardMounted = false;
-static TickType_t s_nextSdcardMountAttempt = 0;
+static int64_t s_nextSdcardCheckUs = 0;
+static uint8_t s_sdcardStatusFailures = 0;
 
 #if CONFIG_JC4880_APP_INTERNET_RADIO
 static InternetRadio *s_internetRadioApp = nullptr;
@@ -187,7 +190,6 @@ static esp_timer_handle_t s_hapticPulseTimer = nullptr;
 static bool s_hapticPwmReady = false;
 static lv_obj_t *s_displayRotationPreviewMsgbox = nullptr;
 
-static bool sync_sdcard_mount_state(bool try_mount);
 
 static BaseType_t create_background_task_prefer_psram(TaskFunction_t task,
                                                       const char *name,
@@ -1282,29 +1284,43 @@ static void list_serial_apps(void)
     }
 }
 
-static bool start_serial_app(const std::string &query)
+// Exercise the same UI task and stack as a launcher tap. Pass the app ID,
+// never a borrowed app pointer, across the asynchronous boundary.
+static void send_serial_app_event(void *context)
+{
+    std::unique_ptr<ESP_Brookesia_CoreAppEventData_t> event(
+        static_cast<ESP_Brookesia_CoreAppEventData_t *>(context));
+    const bool ok = s_phone->sendAppEvent(event.get());
+    printf("[app] event id=%d result=%s ui_stack_free=%u\r\n", event->id, ok ? "ok" : "failed",
+           static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+}
+
+static bool queue_serial_app_event(const std::string &query, bool close)
 {
     if (s_phone == nullptr) {
         printf("[app] phone unavailable\r\n");
         return false;
     }
 
-    ESP_Brookesia_CoreApp *app = find_installed_app_by_name(query);
+    bsp_display_lock(0);
+    ESP_Brookesia_CoreApp *app = close ? s_phone->getManager().getActiveApp() : find_installed_app_by_name(query);
     if (app == nullptr) {
-        printf("[app] not found: %s\r\n", query.c_str());
+        bsp_display_unlock();
+        printf("[app] not found: %s\r\n", close ? "active app" : query.c_str());
         return false;
     }
 
-    ESP_Brookesia_CoreAppEventData_t app_event_data = {
+    auto *event = new (std::nothrow) ESP_Brookesia_CoreAppEventData_t{
         .id = app->getId(),
-        .type = ESP_BROOKESIA_CORE_APP_EVENT_TYPE_START,
+        .type = close ? ESP_BROOKESIA_CORE_APP_EVENT_TYPE_STOP : ESP_BROOKESIA_CORE_APP_EVENT_TYPE_START,
     };
-
-    bsp_display_lock(0);
-    const bool ok = s_phone->sendAppEvent(&app_event_data);
+    const bool ok = event && (lv_async_call(send_serial_app_event, event) == LV_RES_OK);
+    if (!ok) {
+        delete event;
+    }
+    printf("[app] %s name=\"%s\" id=%d %s\r\n", close ? "close" : "start",
+           app->getName(), app->getId(), ok ? "queued" : "failed");
     bsp_display_unlock();
-
-    printf("[app] start name=\"%s\" id=%d %s\r\n", app->getName(), app->getId(), ok ? "queued" : "failed");
     return ok;
 }
 
@@ -1364,6 +1380,8 @@ static void print_serial_command_help(void)
     printf("[serial]   help\r\n");
     printf("[serial]   app.list\r\n");
     printf("[serial]   app.start <app name>\r\n");
+    printf("[serial]   app.close\r\n");
+    printf("[serial]   sd.status\r\n");
     printf("[serial]   settings.gpio.build\r\n");
     printf("[serial]   display.status\r\n");
     printf("[serial]   display.rotate 0|90|180|270\r\n");
@@ -1447,7 +1465,27 @@ static void handle_serial_command(const std::string &raw_command)
     }
 
     if (command == "app.list") {
+        bsp_display_lock(0);
         list_serial_apps();
+        bsp_display_unlock();
+        return;
+    }
+
+    if (command == "app.close") {
+        queue_serial_app_event("", true);
+        return;
+    }
+
+    if (command == "sd.status") {
+        sdmmc_host_state_t state = {};
+        xSemaphoreTake(s_sdcardMutex, portMAX_DELAY);
+        sdmmc_host_get_state(&state);
+        printf("[sd] mounted=%s slots=%d sd_width=%u c6_width=%u uptime_ms=%lld\r\n",
+               s_sdcardMounted ? "yes" : "no", state.num_of_init_slots,
+               static_cast<unsigned>(sdmmc_host_get_slot_width(SDMMC_HOST_SLOT_0)),
+               static_cast<unsigned>(sdmmc_host_get_slot_width(SDMMC_HOST_SLOT_1)),
+               static_cast<long long>(esp_timer_get_time() / 1000));
+        xSemaphoreGive(s_sdcardMutex);
         return;
     }
 
@@ -1500,7 +1538,7 @@ static void handle_serial_command(const std::string &raw_command)
             printf("[app] usage: app.start <app name>\r\n");
             return;
         }
-        start_serial_app(app_name);
+        queue_serial_app_event(app_name, false);
         return;
     }
 
@@ -2560,57 +2598,56 @@ static bool probe_sdcard_health(void)
     return (bsp_sdcard != nullptr) && (sdmmc_get_status(bsp_sdcard) == ESP_OK);
 }
 
-static bool sync_sdcard_mount_state(bool try_mount)
+extern "C" bool app_storage_is_sdcard_mounted(void)
+{
+    if (s_sdcardMutex == nullptr) {
+        return false;
+    }
+    // Status panels and in-progress recordings must never trigger SD traffic
+    // or tear down another app's filesystem.
+    xSemaphoreTake(s_sdcardMutex, portMAX_DELAY);
+    const bool mounted = s_sdcardMounted;
+    xSemaphoreGive(s_sdcardMutex);
+    return mounted;
+}
+
+extern "C" bool app_storage_ensure_sdcard_available(void)
 {
     if (s_sdcardMutex == nullptr) {
         return false;
     }
 
     xSemaphoreTake(s_sdcardMutex, portMAX_DELAY);
-
-    if (s_sdcardMounted && !probe_sdcard_health()) {
-        esp_err_t unmount_ret = bsp_sdcard_unmount();
-        if (unmount_ret != ESP_OK) {
-            ESP_LOGW(TAG, "SD card unmount after removal failed: %s", esp_err_to_name(unmount_ret));
-        }
-        s_sdcardMounted = false;
-        s_nextSdcardMountAttempt = xTaskGetTickCount() + kSdcardMountRetryPeriod;
-    }
-
-    if (!s_sdcardMounted && try_mount) {
-        const TickType_t now = xTaskGetTickCount();
-        if ((s_nextSdcardMountAttempt == 0) || (now >= s_nextSdcardMountAttempt)) {
+    if (esp_timer_get_time() >= s_nextSdcardCheckUs) {
+        if (s_sdcardMounted) {
+            // A busy card can miss a status command. Require three independent
+            // failures before treating it as removed, even with several apps polling.
+            if (probe_sdcard_health()) {
+                s_sdcardStatusFailures = 0;
+            } else if (++s_sdcardStatusFailures >= 3) {
+                const esp_err_t ret = bsp_sdcard_unmount();
+                if (ret != ESP_OK) {
+                    ESP_LOGW(TAG, "SD card unmount after removal failed: %s", esp_err_to_name(ret));
+                }
+                s_sdcardMounted = false;
+            }
+        } else {
             set_sdcard_probe_log_levels(ESP_LOG_NONE, ESP_LOG_ERROR, ESP_LOG_ERROR);
             const esp_err_t mount_ret = bsp_sdcard_mount();
             set_sdcard_probe_log_levels(ESP_LOG_INFO, ESP_LOG_ERROR, ESP_LOG_ERROR);
-
+            s_sdcardMounted = (mount_ret == ESP_OK);
+            s_sdcardStatusFailures = 0;
             if (mount_ret != ESP_OK) {
-                ESP_LOGW(TAG, "SD card mount failed: %s", esp_err_to_name(mount_ret));
-            }
-
-            s_sdcardMounted = (mount_ret == ESP_OK) && probe_sdcard_health();
-            if (!s_sdcardMounted) {
-                bsp_sdcard_unmount();
-                s_nextSdcardMountAttempt = now + kSdcardMountRetryPeriod;
-            } else {
-                s_nextSdcardMountAttempt = 0;
+                ESP_LOGW(TAG, "SD card unavailable: %s", esp_err_to_name(mount_ret));
             }
         }
+        s_nextSdcardCheckUs = esp_timer_get_time() +
+                              (s_sdcardMounted ? kSdcardHealthIntervalUs : kSdcardMountRetryUs);
     }
 
-    const bool mounted = s_sdcardMounted;
+    const bool mounted = s_sdcardMounted && s_sdcardStatusFailures == 0;
     xSemaphoreGive(s_sdcardMutex);
     return mounted;
-}
-
-extern "C" bool app_storage_is_sdcard_mounted(void)
-{
-    return sync_sdcard_mount_state(false);
-}
-
-extern "C" bool app_storage_ensure_sdcard_available(void)
-{
-    return sync_sdcard_mount_state(true);
 }
 
 static bool load_nvs_string(const char *key, std::string &value)
@@ -2971,12 +3008,14 @@ extern "C" void app_main(void)
         }
     };
     cfg.lvgl_port_cfg.task_affinity = 0;
+    cfg.lvgl_port_cfg.task_stack = 12288;
     lv_display_t *display = bsp_display_start_with_config(&cfg);
     ESP_ERROR_CHECK(display != nullptr ? ESP_OK : ESP_ERR_INVALID_STATE);
     // Match the Settings slider and its initial value to avoid a full-brightness flash.
     int32_t brightness = 20;
     (void)load_nvs_i32(kNvsKeyDisplayBrightness, brightness);
-    play_elma_boot(std::clamp<int32_t>(brightness, 20, 100));
+    brightness = std::clamp<int32_t>(brightness, 20, 100);
+    ElmaBoot *boot = play_elma_boot(brightness);
 
     bsp_display_lock(0);
 
@@ -3090,8 +3129,13 @@ extern "C" void app_main(void)
                          "free psram size: %d KB, total psram size: %d KB",
                          free_sram_size_kb, total_sram_size_kb, free_psram_size_kb, total_psram_size_kb);
 
-    
-    ESP_LOGI(TAG,"setup done");
+    const bool home_loaded = lv_scr_act() == phone->getCoreHome().getMainScreen();
+    const bool skipped_animation = boot == nullptr;
+    finish_elma_boot(boot);
+    if (skipped_animation) {
+        bsp_display_brightness_set(brightness);
+    }
+    ESP_LOGI(TAG, "setup done, first screen=%s", home_loaded ? "home" : "overlay");
     bsp_display_unlock();
     init_serial_command_console();
 

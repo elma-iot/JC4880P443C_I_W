@@ -71,6 +71,10 @@ std::vector<lv_color_t *> s_tile_preview_buffers;
 lv_timer_t *s_thumbnail_loader_timer = nullptr;
 
 AppImageDisplay *s_active_app = nullptr;
+TaskHandle_t s_directory_worker = nullptr;
+bool s_directory_scan_enabled = false;
+bool s_initial_scan_pending = false;
+bool s_gallery_card_ready = false;
 int s_visible_canvas = 0;
 int s_current_index = -1;
 int s_last_transition = -1;
@@ -116,6 +120,7 @@ struct PendingViewerRequest {
 
 struct PendingImageListRefresh {
     AppImageDisplay *app = nullptr;
+    bool card_ready = false;
     std::vector<std::string> image_paths;
 };
 
@@ -350,22 +355,16 @@ static std::vector<std::string> scan_supported_image_paths()
     };
 
     if (!app_storage_ensure_sdcard_available()) {
-        ESP_LOGW(TAG, "SD card is unavailable for image scan");
+        ESP_LOGD(TAG, "SD card is unavailable for image scan");
         return image_paths;
     }
 
     for (size_t index = 0; index < (sizeof(directories) / sizeof(directories[0])); ++index) {
-        ESP_LOGI(TAG, "Scanning image directory %s", directories[index]);
         scan_supported_images_in_directory(directories[index], image_paths);
     }
 
     std::sort(image_paths.begin(), image_paths.end());
     image_paths.erase(std::unique(image_paths.begin(), image_paths.end()), image_paths.end());
-    ESP_LOGI(TAG, "Found %u supported images on SD card", static_cast<unsigned>(image_paths.size()));
-    for (size_t index = 0; index < image_paths.size(); ++index) {
-        ESP_LOGI(TAG, "image[%u]=%s", static_cast<unsigned>(index), image_paths[index].c_str());
-    }
-
     return image_paths;
 }
 
@@ -1702,7 +1701,7 @@ static bool show_image_index(AppImageDisplay *app, int index, bool animate)
 static void show_image_index_async(void *context)
 {
     std::unique_ptr<PendingViewerRequest> request(static_cast<PendingViewerRequest *>(context));
-    if ((request == nullptr) || (request->app == nullptr) || (image_muxe == nullptr)) {
+    if ((request == nullptr) || (request->app == nullptr) || (request->app != s_active_app) || (image_muxe == nullptr)) {
         ESP_LOGW(TAG, "show_image_index_async ignored request=%p app=%p mutex=%p",
                  request.get(),
                  request == nullptr ? nullptr : request->app,
@@ -2138,7 +2137,8 @@ static void populate_gallery_tiles(AppImageDisplay *app)
         lv_obj_clear_flag(empty_card, LV_OBJ_FLAG_SCROLLABLE);
 
         lv_obj_t *empty_title = lv_label_create(empty_card);
-        lv_label_set_text(empty_title, "No supported images found");
+        lv_label_set_text(empty_title, s_initial_scan_pending ? "Checking SD card..." :
+                          (s_gallery_card_ready ? "No supported images found" : "SD card unavailable"));
         lv_obj_set_style_text_font(empty_title, &lv_font_montserrat_22, 0);
         lv_obj_set_style_text_color(empty_title, lv_color_white(), 0);
         lv_obj_align(empty_title, LV_ALIGN_TOP_LEFT, 0, 0);
@@ -2146,8 +2146,9 @@ static void populate_gallery_tiles(AppImageDisplay *app)
         lv_obj_t *empty_text = lv_label_create(empty_card);
         lv_obj_set_width(empty_text, kScreenWidth - 88);
         lv_label_set_long_mode(empty_text, LV_LABEL_LONG_WRAP);
-        lv_label_set_text(empty_text,
-                          "Put JPG, JPEG, or PNG files in /sdcard/image or /sdcard/imagefolder. New files are picked up automatically while this screen stays open.");
+        lv_label_set_text(empty_text, s_initial_scan_pending || s_gallery_card_ready
+                          ? "Place JPG or PNG files in /image or /imagefolder on the card. New files appear automatically."
+                          : "Insert a FAT32 microSD card. The gallery will check again automatically.");
         lv_obj_set_style_text_font(empty_text, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_color(empty_text, lv_color_hex(0xC6D0DB), 0);
         lv_obj_align(empty_text, LV_ALIGN_TOP_LEFT, 0, 44);
@@ -2386,11 +2387,13 @@ static void apply_image_path_refresh_async(void *context)
     }
 
     const std::vector<std::string> previous_paths = refresh->app->imagePathsSnapshot();
-    if (previous_paths == refresh->image_paths) {
+    if (!s_initial_scan_pending && s_gallery_card_ready == refresh->card_ready && previous_paths == refresh->image_paths) {
         update_gallery_count_label(previous_paths.size());
         return;
     }
 
+    s_initial_scan_pending = false;
+    s_gallery_card_ready = refresh->card_ready;
     std::string current_path;
     if ((s_current_index >= 0) && (static_cast<size_t>(s_current_index) < previous_paths.size())) {
         current_path = previous_paths[static_cast<size_t>(s_current_index)];
@@ -2433,37 +2436,55 @@ static void apply_image_path_refresh_async(void *context)
 static void image_directory_refresh_task(void *context)
 {
     AppImageDisplay *app = static_cast<AppImageDisplay *>(context);
-    std::vector<std::string> last_seen_paths = scan_supported_image_paths();
-    prune_thumbnail_cache(last_seen_paths);
+    TickType_t wait = portMAX_DELAY;
 
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(kImageDirectoryPollMs));
-
-        if ((app == nullptr) || (s_active_app != app)) {
+        // Open and resume wake us immediately. Do no card I/O while minimized.
+        ulTaskNotifyTake(pdTRUE, wait);
+        wait = pdMS_TO_TICKS(kImageDirectoryPollMs);
+        if (!bsp_display_lock(0)) {
+            continue;
+        }
+        const bool active = s_directory_scan_enabled && (s_active_app == app);
+        bsp_display_unlock();
+        if (!active) {
+            wait = portMAX_DELAY;
             continue;
         }
 
         std::vector<std::string> scanned_paths = scan_supported_image_paths();
-        if (scanned_paths == last_seen_paths) {
+        const bool card_ready = app_storage_is_sdcard_mounted();
+        if (!bsp_display_lock(0)) {
+            continue;
+        }
+        const size_t old_count = app->imagePathCount();
+        bool changed = s_initial_scan_pending || (s_gallery_card_ready != card_ready) || (old_count != scanned_paths.size());
+        for (size_t i = 0; !changed && (i < old_count); ++i) {
+            changed = app->imagePathAt(i) != scanned_paths[i];
+        }
+        const bool refresh_needed = changed && s_directory_scan_enabled && (s_active_app == app);
+        bsp_display_unlock();
+        if (!refresh_needed) {
             continue;
         }
 
         ESP_LOGI(TAG,
                  "Detected image directory change old_count=%u new_count=%u",
-                 static_cast<unsigned>(last_seen_paths.size()),
+                 static_cast<unsigned>(old_count),
                  static_cast<unsigned>(scanned_paths.size()));
-        prune_thumbnail_cache(scanned_paths);
+        if (!scanned_paths.empty()) {
+            prune_thumbnail_cache(scanned_paths);
+        }
 
         PendingImageListRefresh *refresh = new (std::nothrow) PendingImageListRefresh();
         if (refresh == nullptr) {
             ESP_LOGE(TAG, "Failed to allocate image refresh payload");
-            last_seen_paths = std::move(scanned_paths);
             continue;
         }
 
         refresh->app = app;
+        refresh->card_ready = card_ready;
         refresh->image_paths = std::move(scanned_paths);
-        last_seen_paths = refresh->image_paths;
 
         if (!queue_lvgl_async_locked(apply_image_path_refresh_async, refresh)) {
             ESP_LOGW(TAG, "Failed to queue image directory refresh");
@@ -2490,12 +2511,6 @@ AppImageDisplay::~AppImageDisplay()
 
 bool AppImageDisplay::run(void)
 {
-    s_active_app = this;
-
-    if (!_image_paths_loaded) {
-        replaceImagePaths(scanImagePaths());
-    }
-
     ESP_LOGI(TAG, "run begin image_count=%u", static_cast<unsigned>(imagePathCount()));
 
     if (image_task_event == nullptr) {
@@ -2535,7 +2550,10 @@ bool AppImageDisplay::run(void)
             .callback = &timer_refersh_task,
             .name = "image_idle"
         };
-        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &time_refer_handle));
+        if (esp_timer_create(&timer_args, &time_refer_handle) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to create image idle timer");
+            return false;
+        }
     }
 
     static bool s_worker_started = false;
@@ -2553,19 +2571,17 @@ bool AppImageDisplay::run(void)
         s_worker_started = true;
     }
 
-    static bool s_directory_worker_started = false;
-    if (!s_directory_worker_started) {
+    if (s_directory_worker == nullptr) {
         if (create_background_task_prefer_psram(image_directory_refresh_task,
                                                 "ImageScan",
-                                                6144,
+                                                8192,
                                                 this,
                                                 2,
-                                                nullptr,
+                                                &s_directory_worker,
                                                 0) != pdPASS) {
             ESP_LOGE(TAG, "Failed to start image directory worker");
             return false;
         }
-        s_directory_worker_started = true;
     }
 
     static bool s_thumbnail_worker_started = false;
@@ -2583,8 +2599,12 @@ bool AppImageDisplay::run(void)
         s_thumbnail_worker_started = true;
     }
 
+    s_active_app = this;
+    s_initial_scan_pending = !_image_paths_loaded;
     app_image_display_init();
     build_gallery_ui(this);
+    s_directory_scan_enabled = true;
+    xTaskNotifyGive(s_directory_worker);
 
     s_current_index = -1;
     s_fullscreen_visible = false;
@@ -2597,6 +2617,7 @@ bool AppImageDisplay::run(void)
 
 bool AppImageDisplay::pause(void)
 {
+    s_directory_scan_enabled = false;
     stop_idle_slideshow();
     ESP_LOGI(TAG, "pause current_index=%d", s_current_index);
     return true;
@@ -2604,6 +2625,8 @@ bool AppImageDisplay::pause(void)
 
 bool AppImageDisplay::resume(void)
 {
+    s_directory_scan_enabled = true;
+    xTaskNotifyGive(s_directory_worker);
     ESP_LOGI(TAG, "resume current_index=%d visible=%s", s_current_index, s_fullscreen_visible ? "yes" : "no");
     maybe_queue_debug_open(this);
     note_viewer_interaction();
@@ -2621,6 +2644,7 @@ bool AppImageDisplay::back(void)
 
 bool AppImageDisplay::close(void)
 {
+    s_directory_scan_enabled = false;
     stop_idle_slideshow();
     stop_thumbnail_loader();
     s_fullscreen_visible = false;

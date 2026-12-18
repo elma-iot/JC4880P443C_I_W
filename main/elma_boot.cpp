@@ -68,16 +68,23 @@ bool unpack(Workspace &work, const Frame &frame)
 }
 } // namespace
 
-void play_elma_boot(int brightness_percent)
+struct ElmaBoot {
+    Workspace work;
+    lv_img_dsc_t image;
+    lv_obj_t *cover;
+};
+
+ElmaBoot *play_elma_boot(int brightness_percent)
 {
-    auto *work = static_cast<Workspace *>(heap_caps_malloc(sizeof(Workspace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!work) {
+    auto *boot = static_cast<ElmaBoot *>(heap_caps_malloc(sizeof(ElmaBoot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!boot) {
         ESP_LOGW(kTag, "Skipping startup animation (PSRAM unavailable)");
-        bsp_display_brightness_set(brightness_percent);
-        return;
+        return nullptr;
     }
 
-    lv_img_dsc_t image = {};
+    auto *work = &boot->work;
+    auto &image = boot->image;
+    image = {};
     image.header.cf = LV_IMG_CF_TRUE_COLOR;
     image.header.w = kWidth;
     image.header.h = kHeight;
@@ -85,7 +92,8 @@ void play_elma_boot(int brightness_percent)
     image.data = reinterpret_cast<uint8_t *>(work->pixels);
 
     bsp_display_lock(0);
-    auto *cover = lv_obj_create(lv_layer_top());
+    // The system layer survives screen changes, including phone->begin().
+    auto *cover = boot->cover = lv_obj_create(lv_layer_sys());
     lv_obj_remove_style_all(cover);
     lv_obj_set_size(cover, LV_PCT(100), LV_PCT(100));
     lv_obj_clear_flag(cover, LV_OBJ_FLAG_SCROLLABLE);
@@ -123,8 +131,19 @@ void play_elma_boot(int brightness_percent)
     if (!complete) ESP_LOGW(kTag, "Incomplete startup animation");
     ESP_LOGI(kTag, "MIE startup: %u/%u frames in %ld ms", rendered, kFrames,
              static_cast<long>((esp_timer_get_time() - start) / 1000));
-    lv_obj_del(cover);
-    lv_img_cache_invalidate_src(&image);
     bsp_display_unlock();
-    heap_caps_free(work);
+    return boot;
+}
+
+void finish_elma_boot(ElmaBoot *boot)
+{
+    // Delete the cover and flush the initialized screen in the same locked
+    // refresh. Never expose LVGL's default white screen between them.
+    if (boot) {
+        lv_obj_del(boot->cover);
+        lv_img_cache_invalidate_src(&boot->image);
+    }
+    lv_obj_invalidate(lv_scr_act());
+    lv_refr_now(nullptr);
+    heap_caps_free(boot);
 }

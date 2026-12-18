@@ -21,6 +21,21 @@ LV_IMG_DECLARE(img_app_music_player);
 
 static const char *TAG = "MusicPlayer";
 
+static bool has_music_playback()
+{
+    if (!_music_player_ui_has_active_session()) {
+        return false;
+    }
+    // Browsing while paused can move the selection away from the playing file.
+    const uint32_t count = music_library_get_count();
+    for (uint32_t index = 0; index < count; ++index) {
+        if (music_library_is_playing(index)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 MusicPlayer::MusicPlayer():
     ESP_Brookesia_PhoneApp("Music Player", &img_app_music_player, true)
 {
@@ -50,10 +65,12 @@ bool MusicPlayer::back(void)
     ESP_LOGI(TAG, "back");
     _music_player_ui_exit_pause();
 
-    const esp_err_t ret = audio_player_pause();
-    if ((ret != ESP_OK) && (ret != ESP_ERR_INVALID_STATE)) {
-        ESP_LOGE(TAG, "audio_player_pause failed: %s", esp_err_to_name(ret));
-        return false;
+    if (has_music_playback() && audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING) {
+        const esp_err_t ret = audio_player_pause();
+        if ((ret != ESP_OK) && (ret != ESP_ERR_INVALID_STATE)) {
+            ESP_LOGE(TAG, "audio_player_pause failed: %s", esp_err_to_name(ret));
+            return false;
+        }
     }
 
     return notifyCoreClosed();
@@ -154,6 +171,9 @@ void MusicPlayer::stop_audio_fully(void)
 {
     /* 1. Stop the LVGL music UI state machine. */
     _music_player_ui_exit_pause();
+    if (!has_music_playback()) {
+        return;
+    }
 
     /* 2. Stop the shared audio player task. */
     audio_player_stop();

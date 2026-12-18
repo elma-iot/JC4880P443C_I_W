@@ -199,6 +199,22 @@ i2c_master_bus_handle_t bsp_i2c_get_handle(void)
     return i2c_handle;
 }
 
+static esp_err_t sdcard_release_slot(int slot)
+{
+    // FATFS invokes deinit_p even when init_slot fails before acquiring a
+    // reference. IDF 5.5 decrements the shared host count unconditionally.
+    // Never release the C6's last reference on behalf of the card.
+    sdmmc_host_state_t state = {0};
+    if (slot != SDMMC_HOST_SLOT_0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (sdmmc_host_get_state(&state) == ESP_OK && state.num_of_init_slots == 1 &&
+        sdmmc_host_get_slot_width(SDMMC_HOST_SLOT_1) != 0) {
+        return ESP_OK;
+    }
+    return sdmmc_host_deinit_slot(slot);
+}
+
 static esp_err_t bsp_sdcard_mount_with_profile(const esp_vfs_fat_sdmmc_mount_config_t *mount_config,
                                                const char *profile_name,
                                                int width,
@@ -207,6 +223,7 @@ static esp_err_t bsp_sdcard_mount_with_profile(const esp_vfs_fat_sdmmc_mount_con
 {
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = SDMMC_HOST_SLOT_0;
+    host.deinit_p = sdcard_release_slot;
     host.max_freq_khz = max_freq_khz;
 
     if (use_ldo) {
@@ -250,10 +267,7 @@ static esp_err_t bsp_sdcard_mount_with_profile(const esp_vfs_fat_sdmmc_mount_con
             }
             s_sd_pwr_ctrl_handle = NULL;
         }
-        esp_err_t deinit_ret = sdmmc_host_deinit_slot(host.slot);
-        if ((deinit_ret != ESP_OK) && (deinit_ret != ESP_ERR_INVALID_STATE)) {
-            ESP_LOGW(TAG, "Failed to deinit SD host slot after '%s': %s", profile_name, esp_err_to_name(deinit_ret));
-        }
+        // esp_vfs_fat_sdmmc_mount already released slot 0 on failure.
         ESP_LOGW(TAG, "SD mount profile '%s' failed: %s", profile_name, esp_err_to_name(ret));
         return ret;
     }
@@ -314,16 +328,15 @@ esp_err_t bsp_sdcard_unmount(void)
     }
 
     esp_err_t ret = esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
-    if (ret == ESP_OK) {
-        bsp_sdcard = NULL;
-        s_sdcard_mounted = false;
-        if (s_sd_pwr_ctrl_handle != NULL) {
-            esp_err_t ldo_ret = sd_pwr_ctrl_del_on_chip_ldo(s_sd_pwr_ctrl_handle);
-            if (ldo_ret != ESP_OK) {
-                ESP_LOGW(TAG, "Failed to release on-chip SD LDO during unmount: %s", esp_err_to_name(ldo_ret));
-            }
-            s_sd_pwr_ctrl_handle = NULL;
+    // IDF frees the card before returning the VFS unregister result.
+    bsp_sdcard = NULL;
+    s_sdcard_mounted = false;
+    if (s_sd_pwr_ctrl_handle != NULL) {
+        esp_err_t ldo_ret = sd_pwr_ctrl_del_on_chip_ldo(s_sd_pwr_ctrl_handle);
+        if (ldo_ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to release on-chip SD LDO during unmount: %s", esp_err_to_name(ldo_ret));
         }
+        s_sd_pwr_ctrl_handle = NULL;
     }
 
     return ret;

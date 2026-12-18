@@ -8,16 +8,16 @@ Firmware for the **480 × 800 JC4880P443C_I_W touchscreen**. The ESP32-P4 runs t
   <img src="docs/startup.gif" width="336" alt="ELMA-IoT MIE startup sequence decoded from the firmware">
 </p>
 
-## Install 1.5.0
+## Install 1.5.1
 
 Choose the image for the processor you are updating. The P4 and C6 have separate flash layouts.
 
 | File ending | Use |
 | --- | --- |
-| `_v1.5.0_ota.bin` | P4 application update through **Settings → Firmware** on ELMA-IoT builds |
-| `_W_v1.5.0_full_flash.zip` | P4 installation over USB, including the bootloader and partition table |
-| `_C6_v1.5.0_full_flash.zip` | C6 installation via its own serial connection |
-| `_C6_v1.5.0_merged.bin` | Complete C6 image for flashing at offset `0x0` |
+| `_v1.5.1_ota.bin` | P4 application update through **Settings → Firmware** on ELMA-IoT builds |
+| `_W_v1.5.1_full_flash.zip` | P4 installation over USB, including the bootloader and partition table |
+| `_C6_v1.5.1_full_flash.zip` | C6 installation via its own serial connection |
+| `_C6_v1.5.1_merged.bin` | Complete C6 image for flashing at offset `0x0` |
 
 **Migrating from ESP32P4_Remote 1.4.2?** Use USB for the first installation. The previous firmware checks a different project name and GitHub repository. Full flashing replaces OTA metadata and SPIFFS contents. Back up local files first. The P4 layout uses 16 MB of flash, two `0x7D0000` app slots, NVS, a crash dump partition and 128 KiB of SPIFFS.
 
@@ -31,7 +31,8 @@ The C6 uses ESP-Hosted 2.12.3. Use the [C6 instructions](docs/hardware.md#esp32-
 
 ## What changed
 
-- The ELMA-IoT logo plays the 2.175-second MIE sequence on startup. All 66 frames are embedded, so the animation works without a network or microSD card.
+- Version 1.5.1 keeps the C6 Wi-Fi connection alive when a microSD mount fails. The gallery scans in the background while visible, and Music Player uses less stack when loading playlists. Only the P4 needs this update.
+- The ELMA-IoT logo plays the 2.175-second MIE sequence on startup. All 66 frames are embedded, so the animation works without a network or microSD card. The last frame stays visible until the launcher is ready.
 - The updater follows stable [ELMA-IoT releases](https://github.com/elma-iot/JC4880P443C_I_W/releases). It selects P4 files ending in `_ota.bin` and skips C6 images.
 - The USB console waits for input. The local controller stops polling when inactive, and the LED task sleeps between changes for static colors.
 - Disabled LoRa leaves the joystick bus alone during boot. The P4 factory MAC supplies a stable LoRa node ID.
@@ -47,7 +48,7 @@ The C6 uses ESP-Hosted 2.12.3. Use the [C6 instructions](docs/hardware.md#esp32-
 | Device | Settings, hardware history, display rotation, IMU calibration, audio levels, Calculator |
 | Games | Labyrinth and SEGA emulator with local or BLE controller support |
 
-The launcher starts without a card. Add media under `/music` and `/image` on a microSD card. Recordings go to `/record`, RS-485 exports to `/rs485`, and the web server uses `/web`. Put your own compatible ROMs in `/sega_games`. Save states use `/saved_games`. Local P4 updates are read from `/firmware`.
+The launcher works without a card. For media, use a FAT32 microSD card. Put tracks under `/music` and JPEG or PNG files directly in `/image` or `/imagefolder`. Recordings go to `/record`, RS-485 exports to `/rs485`, and the web server uses `/web`. Put your own compatible ROMs in `/sega_games`. Save states use `/saved_games`. Local P4 updates are read from `/firmware`. Power down before removing a mounted card.
 
 ## Build from source
 
@@ -69,11 +70,11 @@ Use `idf.py menuconfig` → **JC4880 Modular Configuration** for launcher and fe
 idf.py -B build-media -D SDKCONFIG=sdkconfig.media -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.media" build
 ```
 
-To build the coprocessor, run `idf.py build` inside `coprocessor_c6/`. Its output is `build/network_adapter.bin`. From the repository root, run `./tools/package_current_release.ps1` after building both targets. Packages go into `release/v1.5.0/`.
+To build the coprocessor, run `idf.py build` inside `coprocessor_c6/`. Its output is `build/network_adapter.bin`. From the repository root, run `./tools/package_current_release.ps1` after building both targets. Packages go into `release/v1.5.1/`.
 
 ### Boot animation
 
-[The decoder](main/elma_boot.cpp) uses the P4 ROM inflater and one temporary PSRAM workspace. It schedules frames against elapsed time and releases the workspace before the launcher starts. The GIF above is decoded from the same [embedded data](main/elma_boot.bin), with a pause at the end for viewing.
+[The decoder](main/elma_boot.cpp) uses the P4 ROM inflater and one temporary PSRAM workspace. It schedules frames against elapsed time and releases the workspace when the launcher replaces the final frame. The GIF above is decoded from the same [embedded data](main/elma_boot.bin), with a pause at the end for viewing.
 
 ```powershell
 python tools/check_boot.py --preview docs/startup.gif
@@ -84,6 +85,15 @@ To replace the animation, supply your own 66 opaque 384 × 384 PNG renders on a 
 ### USB diagnostics
 
 Open the serial console at 115200 baud. Use `help`, `display.status`, `app.list`, `web.status`, `radio.status`, `recorder.status`, `rs485.status` or `lora.status`. The [smoke test](tools/serial_smoke.py) checks boot and read-only status responses. Serial logs can contain network names and device identifiers. Keep raw captures private.
+
+To reproduce the storage checks, start at the launcher with no card, close any serial monitor and run the first command below. Insert a FAT32 card before running the second command. The [app test](tools/serial_apps.py) uses pyserial, opens and closes each installed app on the display task and checks the active app, uptime and SDMMC slots. It takes control of the screen during the test.
+
+```powershell
+python tools/serial_apps.py COM3 --card absent
+python tools/serial_apps.py COM3 --card present
+```
+
+Use `app.start Music Player`, `app.list` and `app.close` to check a single app manually. With the C6 running, `sd.status` should report one slot before a card mounts and two afterward.
 
 ## Credits
 

@@ -33,6 +33,7 @@
 #include "bsp/esp-bsp.h"
 #include "bsp_board_extra.h"
 #include "neopixel_runtime.h"
+#include "joypad_runtime.h"
 #include "storage_access.h"
 #include "system_ui_service.h"
 #include "driver/gpio.h"
@@ -70,7 +71,7 @@ constexpr uint8_t kRadioSyncWordLsb = 0x24;
 constexpr uint8_t kDefaultTtl = 4;
 constexpr uint32_t kUiTickMs = 250;
 constexpr uint32_t kRxPollMs = 25;
-constexpr uint32_t kRxTaskStack = 6144;
+constexpr uint32_t kRxTaskStack = 10240;
 constexpr UBaseType_t kRxTaskPriority = 4;
 constexpr size_t kMaxLogBytes = 4096;
 constexpr size_t kMaxConversationMessages = 256;
@@ -78,7 +79,13 @@ constexpr size_t kChatHistoryLineBytes = 768;
 constexpr uint32_t kTxTimeoutSteps = 0x09C400; // 10 s at 15.625 us per step
 constexpr int64_t kTxWaitDeadlineUs = 12000000;
 constexpr int64_t kInvalidIrqAssumeTxUs = 700000;
-constexpr size_t kMaxPayloadBytes = 220;
+constexpr size_t kMaxSpiPayloadBytes = 220;
+// E22 UART auto-packetizes a stream in its 1000-byte buffer. Keep room
+// for the mesh header and fixed-address prefix, even for protected chats.
+constexpr size_t kMaxUartPayloadBytes = 768;
+constexpr size_t kFrameHeaderBytes = 18;
+static_assert(kFrameHeaderBytes + kMaxSpiPayloadBytes <= UINT8_MAX);
+static_assert(kFrameHeaderBytes + kMaxUartPayloadBytes + 3 < 1000);
 constexpr size_t kRecentFrameCount = 24;
 constexpr uint32_t kUartAuxTimeoutMs = 250;
 constexpr uint32_t kUartFrameGapMs = 20;
@@ -94,7 +101,8 @@ constexpr uint32_t kHistoryWriteTaskStack = 6144;
 constexpr int64_t kPairSessionTimeoutMs = 90000;
 constexpr int64_t kRecentPairRetentionMs = 180000;
 constexpr int64_t kPendingUnpairRetryMs = 5000;
-constexpr int64_t kPendingPrivateRetryMs = 5000;
+constexpr int64_t kPendingPrivateRetryMs = 8000;
+constexpr uint8_t kPrivateRetryLimit = 3;
 constexpr int64_t kRecentPrivateMessageRetentionMs = 180000;
 
 constexpr uint8_t kE22CommandWritePersistent = 0xC0;
@@ -245,6 +253,11 @@ struct ConversationEntry {
     uint64_t pending_token = 0;
     bool transmit_pending = false;
     bool transmit_failed = false;
+    bool history_queued = false;
+    // Only current-session transmissions are eligible for automatic retries.
+    // An edit has a new wire ID but keeps the original bubble ID.
+    uint8_t remaining_retries = 0;
+    std::string delivery_id;
 };
 
 enum class ViewMode : uint8_t {
@@ -590,10 +603,17 @@ struct DebugUiActionContext {
     std::string peer_id;
 };
 
+bool local_controller_active()
+{
+    jc4880_joypad_config_t config = {};
+    return jc4880_joypad_get_config(&config) && config.backend == JC4880_JOYPAD_BACKEND_MANUAL;
+}
+
 bool is_printable_text(const std::string &text)
 {
     return std::all_of(text.begin(), text.end(), [](unsigned char character) {
-        return std::isprint(character) || std::isspace(character);
+        // UTF-8 continuation bytes are not printable in the C locale.
+        return (character >= 0x20 && character != 0x7f) || std::isspace(character);
     });
 }
 
@@ -655,7 +675,7 @@ struct LoRaMeshApp::Impl {
     lv_obj_t *active_text_input = nullptr;
     ChatActionOverlayMode chat_action_overlay_mode = ChatActionOverlayMode::None;
     uint32_t node_id = 0;
-    uint32_t next_sequence = 1;
+    uint16_t next_sequence = static_cast<uint16_t>(esp_random());
     uint32_t tx_count = 0;
     uint32_t rx_count = 0;
     uint32_t relay_count = 0;
@@ -681,6 +701,8 @@ struct LoRaMeshApp::Impl {
     bool startup_ok = false;
     bool ui_paused = false;
     bool settings_apply_pending = false;
+    jc4880::lora_mesh::MeshSettings pending_radio_settings;
+    std::string pending_radio_display_name;
     bool settings_apply_run_self_test = false;
     bool pending_self_test_on_next_open = false;
     bool pending_self_test_allow_uart_autodetect = true;
@@ -761,6 +783,7 @@ struct LoRaMeshApp::Impl {
     std::vector<PendingPairConfirmation> pending_pair_confirmations;
     std::vector<ConversationEntry> conversation;
     std::deque<std::pair<std::string, std::string>> pending_history_writes;
+    std::string active_history_write_path;
     std::deque<RecentStringRecord> recent_pair_ids;
     std::deque<RecentStringRecord> recent_private_message_ids;
     PendingOutgoingPairRequest pending_outgoing_pair_request;
@@ -821,6 +844,7 @@ struct LoRaMeshApp::Impl {
         std::string conversation_id;
         std::string payload;
         std::string message_id;
+        std::string edited_message_id;
         std::string quoted_message_id;
         std::string quoted_preview;
         std::string bubble_text;
@@ -1509,21 +1533,30 @@ struct LoRaMeshApp::Impl {
                                            const std::string &message_id,
                                            jc4880::lora_mesh::DeliveryState state,
                                            int64_t last_attempt_ms,
-                                           bool rewrite_history = true)
+                                           bool persist = true)
     {
-        ConversationEntry *entry = find_conversation_entry_locked(conversation_id, message_id);
-        if (entry == nullptr) {
+        auto entry = std::find_if(conversation.begin(), conversation.end(), [&](const ConversationEntry &item) {
+            return item.outgoing && item.conversation_id == conversation_id &&
+                   !message_id.empty() && item.delivery_id == message_id;
+        });
+        if (entry == conversation.end()) {
             return false;
+        }
+        if (entry->delivery_state == jc4880::lora_mesh::DeliveryState::Delivered) {
+            return true;
         }
 
         entry->delivery_state = state;
+        entry->pending_token = 0;
         entry->last_delivery_attempt_ms = last_attempt_ms;
         entry->transmit_pending = (state == jc4880::lora_mesh::DeliveryState::PendingTx);
         entry->transmit_failed = (state == jc4880::lora_mesh::DeliveryState::Failed);
         conversation_dirty = true;
         target_list_dirty = true;
-        if (rewrite_history && !rewrite_conversation_history_locked(conversation_id)) {
-            append_line_capped(log_text, std::string("Failed to rewrite chat history for ") + conversation_id);
+        if (persist) {
+            // The chat may never have been opened, and the RAM cache is bounded.
+            // Keep the original append and the receipt in the same FIFO.
+            append_conversation_history_locked(*entry);
         }
         return true;
     }
@@ -1728,14 +1761,15 @@ struct LoRaMeshApp::Impl {
         entry->quoted_preview = shorten_reply_preview(quoted_preview);
         conversation_dirty = true;
         target_list_dirty = true;
-        if (rewrite_history && !rewrite_conversation_history_locked(conversation_id)) {
-            append_line_capped(log_text, std::string("Failed to rewrite chat history for ") + conversation_id);
+        if (rewrite_history) {
+            append_conversation_history_locked(*entry);
         }
         return true;
     }
 
     uint64_t stage_pending_message_edit_locked(const std::string &conversation_id,
                                                const std::string &message_id,
+                                               const std::string &delivery_id,
                                                const std::string &text,
                                                const std::string &quoted_message_id,
                                                const std::string &quoted_preview)
@@ -1759,6 +1793,8 @@ struct LoRaMeshApp::Impl {
         entry->pending_token = token;
         entry->delivery_state = jc4880::lora_mesh::DeliveryState::PendingTx;
         entry->last_delivery_attempt_ms = 0;
+        entry->delivery_id = delivery_id;
+        entry->remaining_retries = kPrivateRetryLimit;
         entry->transmit_pending = true;
         entry->transmit_failed = false;
         status_text = "Sending mesh message...";
@@ -1805,6 +1841,10 @@ struct LoRaMeshApp::Impl {
                                            ? jc4880::lora_mesh::DeliveryState::None
                                            : jc4880::lora_mesh::DeliveryState::PendingTx,
                                        0);
+        if (conversation_id != jc4880::lora_mesh::kCommonConversationId) {
+            conversation.back().delivery_id = message_id;
+            conversation.back().remaining_retries = kPrivateRetryLimit;
+        }
         status_text = "Sending mesh message...";
         return token;
     }
@@ -1820,6 +1860,7 @@ struct LoRaMeshApp::Impl {
         entry->pending_token = token;
         entry->delivery_state = jc4880::lora_mesh::DeliveryState::PendingTx;
         entry->last_delivery_attempt_ms = esp_timer_get_time() / 1000;
+        --entry->remaining_retries;
         entry->transmit_pending = true;
         entry->transmit_failed = false;
         conversation_dirty = true;
@@ -1839,7 +1880,7 @@ struct LoRaMeshApp::Impl {
     {
         auto entry = std::find_if(conversation.rbegin(), conversation.rend(),
                                   [pending_token, &conversation_id](const ConversationEntry &candidate) {
-                                      return (candidate.pending_token == pending_token) &&
+                                      return (pending_token != 0) && (candidate.pending_token == pending_token) &&
                                              (candidate.conversation_id == conversation_id);
                                   });
 
@@ -1867,7 +1908,7 @@ struct LoRaMeshApp::Impl {
         entry->transmit_pending = false;
         entry->transmit_failed = !ok;
         entry->pending_token = 0;
-        entry->last_delivery_attempt_ms = ok ? (esp_timer_get_time() / 1000) : 0;
+        entry->last_delivery_attempt_ms = esp_timer_get_time() / 1000;
         if (conversation_id == jc4880::lora_mesh::kCommonConversationId) {
             entry->delivery_state = ok ? jc4880::lora_mesh::DeliveryState::None
                                        : jc4880::lora_mesh::DeliveryState::Failed;
@@ -1878,14 +1919,10 @@ struct LoRaMeshApp::Impl {
         conversation_dirty = true;
         target_list_dirty = true;
 
-        if (ok) {
-            if (edit_existing) {
-                if (!rewrite_conversation_history_locked(conversation_id)) {
-                    append_line_capped(log_text, std::string("Failed to rewrite chat history for ") + conversation_id);
-                }
-            } else {
-                append_conversation_history_locked(*entry);
-            }
+        // Retries reuse the message ID. Edits use a distinct transmission ID.
+        const bool retry = edit_existing && (message_id == entry->message_id);
+        if (ok && (!retry || !entry->history_queued)) {
+            append_conversation_history_locked(*entry);
         }
     }
 
@@ -2597,6 +2634,7 @@ struct LoRaMeshApp::Impl {
     {
         std::unique_ptr<PendingUnpairContext> request(static_cast<PendingUnpairContext *>(context));
         if ((request == nullptr) || (request->impl == nullptr)) {
+            request.reset();
             vTaskDelete(nullptr);
             return;
         }
@@ -2606,6 +2644,7 @@ struct LoRaMeshApp::Impl {
                                        request->peer_name,
                                        request->peer_public_key_hex,
                                        request->unpair_id);
+        request.reset();
 
         bsp_display_lock(0);
         (void)lv_async_call(&Impl::refresh_ui_async, impl);
@@ -2670,6 +2709,9 @@ struct LoRaMeshApp::Impl {
             if (!entry.outgoing || entry.conversation_id.empty() || (entry.conversation_id == jc4880::lora_mesh::kCommonConversationId)) {
                 continue;
             }
+            if (entry.remaining_retries == 0 || entry.delivery_id.empty()) {
+                continue;
+            }
             if ((entry.delivery_state != jc4880::lora_mesh::DeliveryState::SentToRadio) &&
                 (entry.delivery_state != jc4880::lora_mesh::DeliveryState::Failed)) {
                 continue;
@@ -2691,11 +2733,6 @@ struct LoRaMeshApp::Impl {
             bubble_text = entry.text;
             payload = entry.text.rfind("[private] ", 0) == 0 ? entry.text.substr(10) : entry.text;
             bubble_meta = stored_state.identity.display_name.empty() ? stored_state.identity.device_id : stored_state.identity.display_name;
-            entry.delivery_state = jc4880::lora_mesh::DeliveryState::PendingTx;
-            entry.last_delivery_attempt_ms = now_ms;
-            entry.transmit_pending = true;
-            entry.transmit_failed = false;
-            conversation_dirty = true;
             return true;
         }
         return false;
@@ -2705,23 +2742,33 @@ struct LoRaMeshApp::Impl {
     {
         std::unique_ptr<PendingDeliveryRetryContext> request(static_cast<PendingDeliveryRetryContext *>(context));
         if ((request == nullptr) || (request->impl == nullptr)) {
+            request.reset();
             vTaskDelete(nullptr);
             return;
         }
 
         Impl *impl = request->impl;
-        (void)impl->send_user_message(request->conversation_id,
-                                      request->conversation_id,
-                                      request->payload,
-                                      request->message_id,
-                                      std::string(),
-                                      request->quoted_message_id,
-                                      request->quoted_preview,
-                                      false,
-                                      request->pending_token,
-                                      request->bubble_text,
-                                      request->bubble_meta,
-                                      true);
+        const bool sent = impl->send_user_message(request->conversation_id,
+                                                  request->conversation_id,
+                                                  request->payload,
+                                                  request->message_id,
+                                                  request->edited_message_id,
+                                                  request->quoted_message_id,
+                                                  request->quoted_preview,
+                                                  false,
+                                                  request->pending_token,
+                                                  request->bubble_text,
+                                                  request->bubble_meta,
+                                                  true);
+        if (!sent) {
+            // A radio startup failure can return before the send is settled.
+            impl->lock();
+            impl->mark_message_delivery_state_locked(request->conversation_id, request->message_id,
+                                                     jc4880::lora_mesh::DeliveryState::Failed,
+                                                     esp_timer_get_time() / 1000, false);
+            impl->unlock();
+        }
+        request.reset();
 
         bsp_display_lock(0);
         (void)lv_async_call(&Impl::refresh_ui_async, impl);
@@ -2737,7 +2784,8 @@ struct LoRaMeshApp::Impl {
 
     bool start_pending_delivery_retry_task_locked()
     {
-        if ((delivery_retry_task != nullptr) || (send_task != nullptr) || (unpair_task != nullptr)) {
+        if (!radio_ready || !stored_state.settings.radio_enabled || settings_apply_pending ||
+            self_test_running || (delivery_retry_task != nullptr) || (send_task != nullptr) || (unpair_task != nullptr)) {
             return false;
         }
 
@@ -2758,35 +2806,37 @@ struct LoRaMeshApp::Impl {
             return false;
         }
 
+        const auto *entry = find_conversation_entry_locked(conversation_id, message_id);
+        if (!entry || !entry->remaining_retries || entry->delivery_id.empty()) {
+            return false;
+        }
+        const std::string delivery_id = entry->delivery_id;
         const uint64_t pending_token = stage_pending_delivery_retry_locked(conversation_id, message_id);
         if (pending_token == 0) {
             return false;
         }
-        if (!rewrite_conversation_history_locked(conversation_id)) {
-            append_line_capped(log_text, std::string("Failed to rewrite chat history for ") + conversation_id);
-        }
 
-        auto *request = new PendingDeliveryRetryContext{.impl = this,
+        auto *request = new (std::nothrow) PendingDeliveryRetryContext{.impl = this,
                                                         .conversation_id = conversation_id,
                                                         .payload = payload,
-                                                        .message_id = message_id,
+                                                        .message_id = delivery_id,
+                                                        .edited_message_id = delivery_id == message_id ? std::string() : message_id,
                                                         .quoted_message_id = quoted_message_id,
                                                         .quoted_preview = quoted_preview,
                                                         .bubble_text = bubble_text,
                                                         .bubble_meta = bubble_meta,
                                                         .pending_token = pending_token};
-        if (request == nullptr) {
-            return false;
-        }
-
         TaskHandle_t task = nullptr;
-        if (!create_task_prefer_psram(&Impl::pending_delivery_retry_task_entry,
-                                      "lora_retry",
-                                      6144,
-                                      request,
-                                      kRxTaskPriority,
-                                      &task)) {
+        if (request == nullptr || !create_task_prefer_psram(&Impl::pending_delivery_retry_task_entry,
+                                                            "lora_retry",
+                                                            10240,
+                                                            request,
+                                                            kRxTaskPriority,
+                                                            &task)) {
             delete request;
+            mark_message_delivery_state_locked(conversation_id, delivery_id,
+                                               jc4880::lora_mesh::DeliveryState::Failed,
+                                               esp_timer_get_time() / 1000, false);
             return false;
         }
 
@@ -3011,6 +3061,7 @@ struct LoRaMeshApp::Impl {
                                        request.display_name.empty() ? request.device_id : request.display_name,
                                        request.public_key_hex,
                                        &ratchet_state);
+            save_state_if_needed_locked();
             close_chat_action_overlay();
             show_peer_chat_locked(request.device_id);
             target_list_dirty = true;
@@ -4141,37 +4192,25 @@ struct LoRaMeshApp::Impl {
 
     void apply_saved_gpio_owner_state(bool radio_enabled)
     {
-        reset_active_radio_gpios();
-
-        if (radio_module_uses_spi(stored_state.settings.radio_module)) {
-            if (radio_enabled) {
-                suspend_conflicting_neopixel_if_needed();
-            } else {
-                resume_suspended_neopixel_if_needed();
-            }
+        if (!radio_enabled) {
+            // The saved UART pins may already belong to the joystick.
+            resume_suspended_neopixel_if_needed();
             return;
         }
 
-        if (radio_enabled) {
-            suspend_conflicting_neopixel_if_needed();
-            configure_role_output_if_present(RadioPinRole::UartTx, 1);
-            configure_role_input_if_present(RadioPinRole::UartRx, false);
-            configure_role_output_if_present(RadioPinRole::Mode0, 0);
-            configure_role_output_if_present(RadioPinRole::Mode1, 0);
-            configure_role_output_if_present(RadioPinRole::Reset, 1);
-            configure_role_output_if_present(RadioPinRole::TxEnable, 0);
-            configure_role_output_if_present(RadioPinRole::RxEnable, 0);
-            configure_role_input_if_present(RadioPinRole::Aux, false);
-        } else {
-            for (size_t role_index = 0; role_index < kRadioPinRoleCount; ++role_index) {
-                const auto role = static_cast<RadioPinRole>(role_index);
-                if (!module_uses_role(stored_state.settings.radio_module, role)) {
-                    continue;
-                }
-                configure_role_output_if_present(role, 0);
-            }
-            resume_suspended_neopixel_if_needed();
+        suspend_conflicting_neopixel_if_needed();
+        reset_active_radio_gpios();
+        if (radio_module_uses_spi(stored_state.settings.radio_module)) {
+            return;
         }
+        configure_role_output_if_present(RadioPinRole::UartTx, 1);
+        configure_role_input_if_present(RadioPinRole::UartRx, false);
+        configure_role_output_if_present(RadioPinRole::Mode0, 0);
+        configure_role_output_if_present(RadioPinRole::Mode1, 0);
+        configure_role_output_if_present(RadioPinRole::Reset, 1);
+        configure_role_output_if_present(RadioPinRole::TxEnable, 0);
+        configure_role_output_if_present(RadioPinRole::RxEnable, 0);
+        configure_role_input_if_present(RadioPinRole::Aux, false);
 
         ESP_LOGI(kTag,
                  "LoRa saved GPIO owner state applied: radio=%s module=%s tx=%d/%d rx=%d/%d m0=%d/%d m1=%d/%d aux=%d/%d",
@@ -4322,72 +4361,57 @@ struct LoRaMeshApp::Impl {
     {
         auto *impl = static_cast<Impl *>(context);
         if (impl != nullptr) {
-            while (true) {
-                impl->lock();
-                const bool run_self_test = impl->settings_apply_run_self_test;
-                impl->settings_apply_pending = false;
-                impl->settings_apply_run_self_test = false;
-                impl->trace_event_locked(run_self_test ? "Settings apply task running self-test refresh"
-                                                       : "Settings apply task refreshing runtime");
-                impl->request_self_test_stop_locked(run_self_test ? "settings self-test requested" : "settings changed");
+            impl->lock();
+            impl->request_self_test_stop_locked("settings changed");
+            // Keep the old pin map valid until all radio users have stopped.
+            // Recheck RX after startup/self-test, since either can start it.
+            impl->rx_task_stop = true;
+            while ((impl->startup_task != nullptr) || (impl->self_test_task != nullptr) ||
+                   (impl->rx_task != nullptr)) {
                 impl->unlock();
-
+                vTaskDelay(pdMS_TO_TICKS(20));
+                impl->lock();
                 impl->rx_task_stop = true;
-                while (impl->rx_task != nullptr) {
-                    vTaskDelay(pdMS_TO_TICKS(20));
-                }
-                while (impl->startup_task != nullptr) {
-                    vTaskDelay(pdMS_TO_TICKS(20));
-                }
-                while (impl->self_test_task != nullptr) {
-                    vTaskDelay(pdMS_TO_TICKS(20));
-                }
+            }
 
-                impl->lock();
+            if (impl->stored_state.settings.radio_enabled) {
                 impl->deinit_radio_locked();
-                impl->self_test_ran = false;
-                impl->self_test_ok = false;
-                impl->self_test_running = false;
-                impl->self_test_stop_requested = false;
-                impl->self_test_task = nullptr;
-                impl->self_test_summary = "Mode: idle";
-                impl->startup_started = false;
-                impl->startup_complete = false;
-                impl->startup_ok = false;
-                const bool runtime_active = (impl->root != nullptr) && (impl->ui_timer != nullptr) && !impl->ui_paused;
-                const bool radio_enabled = impl->stored_state.settings.radio_enabled;
-                bool start_self_test = false;
-                if (run_self_test) {
-                    impl->status_text = "LoRa self-test: starting";
-                    impl->trace_event_locked("Settings requested background self-test");
-                    start_self_test = true;
-                } else if (radio_enabled) {
-                    impl->start_startup_task_locked();
-                } else {
-                    impl->status_text = "Device disabled. Please enable radio in Device Settings.";
-                }
-                const bool request_refresh = runtime_active;
-                const bool repeat = impl->settings_apply_pending;
-                if (!repeat) {
-                    impl->settings_apply_task = nullptr;
-                }
-                impl->unlock();
+                impl->reset_active_radio_gpios();
+            }
+            // Apply the latest request, including any changes made while draining RX.
+            const bool run_self_test = impl->settings_apply_run_self_test;
+            impl->settings_apply_pending = false;
+            impl->settings_apply_run_self_test = false;
+            impl->stored_state.settings = std::move(impl->pending_radio_settings);
+            impl->stored_state.identity.display_name = std::move(impl->pending_radio_display_name);
+            const bool radio_enabled = impl->stored_state.settings.radio_enabled;
+            impl->apply_saved_gpio_owner_state(radio_enabled);
+            impl->self_test_ran = false;
+            impl->self_test_ok = false;
+            impl->self_test_running = false;
+            impl->self_test_stop_requested = false;
+            impl->self_test_summary = "Mode: idle";
+            impl->startup_started = false;
+            impl->startup_complete = false;
+            impl->startup_ok = false;
+            impl->hello_sent = false;
+            impl->target_list_dirty = true;
+            impl->settings_apply_task = nullptr;
+            if (!radio_enabled) {
+                impl->status_text = "Device disabled. Please enable radio in Device Settings.";
+            } else if (run_self_test) {
+                impl->start_self_test_task(false);
+            } else {
+                impl->start_startup_task_locked();
+            }
+            const bool refresh = (impl->root != nullptr) && (impl->ui_timer != nullptr) && !impl->ui_paused;
+            impl->unlock();
 
-                if (start_self_test) {
-                    impl->start_self_test_task_from_worker();
-                }
-
-                // close() owns the display lock while waiting for this worker.
-                // Only request a refresh once the worker handle is cleared.
-                if (request_refresh && !repeat) {
-                    bsp_display_lock(0);
-                    (void)lv_async_call(&Impl::refresh_ui_async, impl);
-                    bsp_display_unlock();
-                }
-
-                if (!repeat) {
-                    break;
-                }
+            // close() may own the display lock while waiting for the worker.
+            if (refresh) {
+                bsp_display_lock(0);
+                (void)lv_async_call(&Impl::refresh_ui_async, impl);
+                bsp_display_unlock();
             }
         }
         vTaskDelete(nullptr);
@@ -4409,36 +4433,6 @@ struct LoRaMeshApp::Impl {
             append_line_capped(log_text, "Failed to start LoRa self-test task");
             ESP_LOGW(kTag, "Failed to start LoRa self-test task");
         }
-    }
-
-    void start_self_test_task_from_worker()
-    {
-        TaskHandle_t task = nullptr;
-
-        lock();
-        if (self_test_task != nullptr) {
-            unlock();
-            return;
-        }
-        self_test_stop_requested = false;
-        self_test_running = true;
-        set_self_test_mode_locked("starting");
-        trace_event_locked("Self-test task start requested");
-        unlock();
-
-        if (!create_task_prefer_psram(&Impl::self_test_task_entry, "lora_mesh_test", 6144, this, kRxTaskPriority, &task)) {
-            lock();
-            self_test_running = false;
-            self_test_summary = "Mode: failed to start";
-            append_line_capped(log_text, "Failed to start LoRa self-test task");
-            ESP_LOGW(kTag, "Failed to start LoRa self-test task");
-            unlock();
-            return;
-        }
-
-        lock();
-        self_test_task = task;
-        unlock();
     }
 
     static void finish_send_ui(void *context)
@@ -4468,6 +4462,7 @@ struct LoRaMeshApp::Impl {
     {
         std::unique_ptr<PendingSendContext> request(static_cast<PendingSendContext *>(context));
         if ((request == nullptr) || (request->impl == nullptr)) {
+            request.reset();
             vTaskDelete(nullptr);
             return;
         }
@@ -4485,6 +4480,17 @@ struct LoRaMeshApp::Impl {
                                                 request->bubble_text,
                                                 request->bubble_meta,
                                                 request->edit_existing);
+        if (!ok) {
+            impl->lock();
+            // Early errors (such as unavailable hardware) can precede settlement.
+            impl->settle_pending_outgoing_message_locked(request->pending_token, request->conversation_id,
+                                                         request->bubble_text, request->bubble_meta,
+                                                         request->message_id, request->quoted_message_id,
+                                                         request->quoted_preview, false, request->edit_existing);
+            impl->unlock();
+        }
+        // FreeRTOS task deletion does not unwind C++ stack objects.
+        request.reset();
 
         bsp_display_lock(0);
         (void)lv_async_call(&Impl::refresh_ui_async, impl);
@@ -4543,7 +4549,7 @@ struct LoRaMeshApp::Impl {
         unlock();
 
         TaskHandle_t task = nullptr;
-        if (!create_task_prefer_psram(&Impl::send_task_entry, "lora_mesh_send", 6144, context, kRxTaskPriority, &task)) {
+        if (!create_task_prefer_psram(&Impl::send_task_entry, "lora_mesh_send", 10240, context, kRxTaskPriority, &task)) {
             delete context;
             set_status("Failed to start LoRa send task");
             return false;
@@ -4638,7 +4644,7 @@ struct LoRaMeshApp::Impl {
 
             while (true) {
                 impl->lock();
-                const bool rx_active = impl->rx_task != nullptr;
+                const bool rx_active = (impl->rx_task != nullptr) || (impl->startup_task != nullptr);
                 const bool stop_requested = impl->self_test_stop_requested;
                 if (rx_active && stop_requested) {
                     impl->self_test_summary = "Mode: stopping after receive task exits";
@@ -4666,23 +4672,18 @@ struct LoRaMeshApp::Impl {
             }
 
             impl->lock();
-            impl->self_test_task = nullptr;
             impl->self_test_running = false;
             impl->self_test_stop_requested = false;
-            const bool restart_rx_task = impl->radio_ready;
-            impl->rx_task_stop = false;
-            impl->unlock();
-
-            if (restart_rx_task) {
-                TaskHandle_t rx_task = nullptr;
-                if (create_task_prefer_psram(&Impl::rx_task_entry, "lora_mesh_rx", kRxTaskStack, impl, kRxTaskPriority, &rx_task)) {
-                    impl->lock();
-                    impl->rx_task = rx_task;
-                    impl->unlock();
-                } else {
-                    impl->set_status("Failed to restart LoRa receive task after self-test");
+            if (impl->radio_ready && impl->stored_state.settings.radio_enabled &&
+                !impl->settings_apply_pending && (impl->rx_task == nullptr)) {
+                impl->rx_task_stop = false;
+                if (!create_task_prefer_psram(&Impl::rx_task_entry, "lora_mesh_rx", kRxTaskStack, impl, kRxTaskPriority, &impl->rx_task)) {
+                    impl->deinit_radio_locked();
+                    impl->status_text = "Failed to restart LoRa receive task after self-test";
                 }
             }
+            impl->self_test_task = nullptr;
+            impl->unlock();
         }
         vTaskDelete(nullptr);
     }
@@ -4866,24 +4867,28 @@ struct LoRaMeshApp::Impl {
         }
     }
 
-    bool send_packet_locked(MeshPacket &packet, const std::string *bubble_text, const std::string &bubble_meta)
+    bool send_packet_locked(MeshPacket &packet, const std::string *bubble_text, const std::string &bubble_meta,
+                            bool *too_long = nullptr)
     {
         if (packet.msg_id.empty()) {
             packet.msg_id = jc4880::lora_mesh::cryptoGenerateNonceHex(8);
         }
-        std::string encoded;
-        if (!jc4880::lora_mesh::encode_mesh_packet(packet, encoded)) {
-            return false;
-        }
-
         MeshFrame frame = {};
         frame.ttl = packet.ttl;
         frame.flags = 0;
         frame.origin = node_id;
         frame.sender = node_id;
-        frame.sequence = next_sequence++;
-        frame.payload = encoded;
+        frame.sequence = allocate_sequence();
         if (!jc4880::lora_mesh::encode_mesh_packet(packet, frame.payload)) {
+            status_text = "Unable to encode this message";
+            return false;
+        }
+        if (frame.payload.size() > max_payload_bytes()) {
+            if (too_long) {
+                *too_long = true;
+            }
+            status_text = "Message too long for this radio. Shorten the text.";
+            append_line_capped(log_text, status_text);
             return false;
         }
 
@@ -4945,7 +4950,7 @@ struct LoRaMeshApp::Impl {
         frame.flags = 0;
         frame.origin = node_id;
         frame.sender = node_id;
-        frame.sequence = next_sequence++;
+        frame.sequence = allocate_sequence();
         packet.msg_id = packet.sender_id + "-" + std::to_string(frame.sequence);
         const bool encoded = jc4880::lora_mesh::encode_mesh_packet(packet, frame.payload);
         unlock();
@@ -5146,243 +5151,125 @@ struct LoRaMeshApp::Impl {
         return response.empty() ? ESP_ERR_TIMEOUT : ESP_OK;
     }
 
-    esp_err_t sync_e22_400t22s_config_locked()
+    // ADDH, ADDL, NETID, REG0, REG1, channel, REG3. Never read or write
+    // the two write-only encryption registers as part of startup or a probe.
+    using E22Registers = std::array<uint8_t, 7>;
+
+    esp_err_t exchange_e22_registers_locked(const E22Registers *temporary, E22Registers &received)
     {
-        if (stored_state.settings.radio_module != RadioModule::E22_400T22S) {
-            return ESP_OK;
-        }
-
-        const E22RuntimeConfig config = build_e22_runtime_config(stored_state.settings);
-        const std::array<uint8_t, 12> write_command = {
-            kE22CommandWritePersistent,
+        std::array<uint8_t, 3 + E22Registers{}.size()> command = {
+            temporary ? kE22CommandWriteTemporary : kE22CommandReadRegisters,
             kE22RegisterStart,
-            kE22RegisterCount,
-            config.addh,
-            config.addl,
-            0x00,
-            config.reg0,
-            config.reg1,
-            config.channel,
-            config.option,
-            0x00,
-            0x00,
+            static_cast<uint8_t>(received.size()),
         };
-        const std::array<uint8_t, 3> read_command = {
-            kE22CommandReadRegisters,
-            kE22RegisterStart,
-            kE22RegisterCount,
-        };
-
-        append_line_capped(log_text, std::string("Programming E22 config ") + describe_e22_runtime_config(config));
-
-        ESP_RETURN_ON_ERROR(uart_set_baudrate(kLoRaUartPort, kE22ProgrammingUartBaudRate),
-                            kTag,
-                            "e22 programming baud setup failed");
-        set_uart_module_mode(false);
-        if (!wait_for_uart_aux_ready(kUartCommandTimeoutMs)) {
-            append_line_capped(log_text, "E22 programming mode did not become ready");
-            return ESP_ERR_TIMEOUT;
+        if (temporary != nullptr) {
+            std::copy(temporary->begin(), temporary->end(), command.begin() + 3);
         }
-
-        uart_flush_input(kLoRaUartPort);
-        ESP_RETURN_ON_FALSE(uart_write_bytes(kLoRaUartPort,
-                                             reinterpret_cast<const char *>(write_command.data()),
-                                             write_command.size()) == static_cast<int>(write_command.size()),
-                            ESP_FAIL,
-                            kTag,
-                            "e22 config write failed");
+        const size_t tx_size = temporary ? command.size() : 3;
+        ESP_RETURN_ON_ERROR(uart_flush_input(kLoRaUartPort), kTag, "E22 input flush failed");
+        ESP_RETURN_ON_FALSE(uart_write_bytes(kLoRaUartPort, command.data(), tx_size) == static_cast<int>(tx_size),
+                            ESP_FAIL, kTag, "E22 command write failed");
         ESP_RETURN_ON_ERROR(uart_wait_tx_done(kLoRaUartPort, pdMS_TO_TICKS(kUartCommandTimeoutMs)),
-                            kTag,
-                            "e22 config tx wait failed");
+                            kTag, "E22 command transmit timeout");
+
+        decltype(command) reply = {};
+        ESP_RETURN_ON_ERROR(uart_read_exact(reply.data(), reply.size(), kUartCommandTimeoutMs),
+                            kTag, "E22 register response timeout");
         ESP_RETURN_ON_FALSE(wait_for_uart_aux_ready(kUartCommandTimeoutMs),
-                            ESP_ERR_TIMEOUT,
-                            kTag,
-                            "e22 config aux wait failed");
-
-        std::array<uint8_t, 12> write_response = {};
-        ESP_RETURN_ON_ERROR(uart_read_exact(write_response.data(), write_response.size(), kUartCommandTimeoutMs),
-                            kTag,
-                            "e22 config response timeout");
-
-        const std::array<uint8_t, 12> write_echo_response = write_command;
-        std::array<uint8_t, 12> read_style_write_response = write_command;
-        read_style_write_response[0] = kE22CommandReadRegisters;
-        if ((write_response != write_echo_response) && (write_response != read_style_write_response)) {
-            append_line_capped(log_text,
-                               std::string("E22 write response mismatch expected=") +
-                       format_hex_bytes(write_echo_response.data(), write_echo_response.size()) +
-                       " or " +
-                       format_hex_bytes(read_style_write_response.data(), read_style_write_response.size()) +
-                                   " actual=" +
-                                   format_hex_bytes(write_response.data(), write_response.size()));
-            ESP_LOGW(kTag,
-                     "E22 config write response differed expected=[%s] or [%s] actual=[%s]",
-                     format_hex_bytes(write_echo_response.data(), write_echo_response.size()).c_str(),
-                     format_hex_bytes(read_style_write_response.data(), read_style_write_response.size()).c_str(),
-                     format_hex_bytes(write_response.data(), write_response.size()).c_str());
-        } else {
-            append_line_capped(log_text,
-                               std::string("E22 write response ") +
-                                   format_hex_bytes(write_response.data(), write_response.size()));
+                            ESP_ERR_TIMEOUT, kTag, "E22 AUX busy after command");
+        // Both C1 reads and C2 temporary writes return C1 + start + count.
+        if (reply[0] != kE22CommandReadRegisters || reply[1] != command[1] || reply[2] != command[2]) {
+            ESP_LOGW(kTag, "Invalid E22 response header %02X %02X %02X", reply[0], reply[1], reply[2]);
+            return ESP_ERR_INVALID_RESPONSE;
         }
-
-        uart_flush_input(kLoRaUartPort);
-        ESP_RETURN_ON_FALSE(uart_write_bytes(kLoRaUartPort,
-                                             reinterpret_cast<const char *>(read_command.data()),
-                                             read_command.size()) == static_cast<int>(read_command.size()),
-                            ESP_FAIL,
-                            kTag,
-                            "e22 config readback request failed");
-        ESP_RETURN_ON_ERROR(uart_wait_tx_done(kLoRaUartPort, pdMS_TO_TICKS(kUartCommandTimeoutMs)),
-                            kTag,
-                            "e22 config readback tx wait failed");
-
-        std::array<uint8_t, 12> read_response = {};
-        const esp_err_t readback_err = uart_read_exact(read_response.data(), read_response.size(), kUartCommandTimeoutMs);
-        if (readback_err == ESP_OK) {
-            append_line_capped(log_text,
-                               std::string("E22 readback ") +
-                                   format_hex_bytes(read_response.data(), read_response.size()));
-            if (read_response[0] != kE22CommandReadRegisters ||
-                read_response[1] != kE22RegisterStart ||
-                read_response[2] != kE22RegisterCount) {
-                ESP_LOGW(kTag,
-                         "E22 config readback header differed actual=[%s]",
-                         format_hex_bytes(read_response.data(), read_response.size()).c_str());
-            } else if (read_response != read_style_write_response) {
-                append_line_capped(log_text,
-                                   std::string("E22 readback mismatch desired=") +
-                                       format_hex_bytes(read_style_write_response.data(), read_style_write_response.size()) +
-                                       " actual=" +
-                                       format_hex_bytes(read_response.data(), read_response.size()));
-                ESP_LOGW(kTag,
-                         "E22 config readback differed desired=[%s] actual=[%s]",
-                         format_hex_bytes(read_style_write_response.data(), read_style_write_response.size()).c_str(),
-                         format_hex_bytes(read_response.data(), read_response.size()).c_str());
-            } else {
-                append_line_capped(log_text, "E22 readback confirmed saved settings");
-            }
-        } else {
-            append_line_capped(log_text, std::string("E22 config readback unavailable err=") + esp_err_to_name(readback_err));
-            ESP_LOGW(kTag, "E22 config readback unavailable err=%s", esp_err_to_name(readback_err));
-        }
-
-        ESP_LOGI(kTag,
-                 "Synchronized E22-400T22S config freq=%" PRIu32 "Hz channel=%u reg0=0x%02X reg1=0x%02X option=0x%02X",
-                 stored_state.settings.frequency_hz,
-                 config.channel,
-                 config.reg0,
-                 config.reg1,
-                 config.option);
+        std::copy(reply.begin() + 3, reply.end(), received.begin());
         return ESP_OK;
+    }
+
+    esp_err_t check_e22_config_locked(bool apply_settings, std::string &detail)
+    {
+        const E22RuntimeConfig config = build_e22_runtime_config(stored_state.settings);
+        E22Registers actual = {};
+        auto check = [&]() -> esp_err_t {
+            ESP_RETURN_ON_FALSE(wait_for_uart_aux_ready(kUartCommandTimeoutMs),
+                                ESP_ERR_TIMEOUT, kTag, "E22 AUX busy before configuration");
+            ESP_RETURN_ON_ERROR(uart_set_baudrate(kLoRaUartPort, kE22ProgrammingUartBaudRate),
+                                kTag, "E22 programming baud failed");
+            set_uart_module_mode(false);
+            ESP_RETURN_ON_FALSE(wait_for_uart_aux_ready(kUartCommandTimeoutMs),
+                                ESP_ERR_TIMEOUT, kTag, "E22 configuration mode timeout");
+            ESP_RETURN_ON_ERROR(exchange_e22_registers_locked(nullptr, actual), kTag, "E22 read failed");
+
+            // Only change settings controlled by this app. Keep NETID, reserved
+            // bits and module-specific options such as the wake-up period.
+            E22Registers desired = actual;
+            desired[0] = config.addh;
+            desired[1] = config.addl;
+            desired[3] = config.reg0;
+            constexpr uint8_t reg1_mask = 0xC0 | kE22AmbientRssiBit | 0x03;
+            desired[4] = (actual[4] & ~reg1_mask) | config.reg1;
+            desired[5] = config.channel;
+            desired[6] = (actual[6] & ~kE22FixedTransmissionBit) | config.option;
+
+            if (apply_settings && actual != desired) {
+                E22Registers ack = {};
+                ESP_RETURN_ON_ERROR(exchange_e22_registers_locked(&desired, ack), kTag, "E22 temporary write failed");
+                ESP_RETURN_ON_FALSE(ack == desired, ESP_ERR_INVALID_RESPONSE, kTag, "E22 temporary write mismatch");
+                ESP_RETURN_ON_ERROR(exchange_e22_registers_locked(nullptr, actual), kTag, "E22 readback failed");
+            }
+            detail = "C1 00 07 " + format_hex_bytes(actual.data(), actual.size());
+            if (actual != desired) {
+                detail += " expected=" + format_hex_bytes(desired.data(), desired.size());
+                return ESP_ERR_INVALID_RESPONSE;
+            }
+            return ESP_OK;
+        };
+
+        // Always leave the UART in data mode, including on a partial reply.
+        detail.clear();
+        esp_err_t result = check();
+        set_uart_module_mode(true);
+        const bool ready = wait_for_uart_aux_ready(kUartCommandTimeoutMs);
+        const esp_err_t baud_result = uart_set_baudrate(kLoRaUartPort, config.uart_baud);
+        const esp_err_t flush_result = uart_flush_input(kLoRaUartPort);
+        if (result == ESP_OK) {
+            result = ready ? baud_result : ESP_ERR_TIMEOUT;
+        }
+        if (result == ESP_OK) {
+            result = flush_result;
+        }
+        if (result != ESP_OK) {
+            detail = std::string(esp_err_to_name(result)) + " " + detail;
+            ESP_LOGW(kTag, "E22 configuration check failed: %s", detail.c_str());
+        } else {
+            ESP_LOGI(kTag, "E22 verified %s", detail.c_str());
+        }
+        append_line_capped(log_text, "E22 readback " + detail);
+        return result;
     }
 
     bool probe_e22_config_link_locked(std::string &detail)
     {
-        if (stored_state.settings.radio_module != RadioModule::E22_400T22S) {
-            return true;
-        }
-
-        const E22RuntimeConfig config = build_e22_runtime_config(stored_state.settings);
-        const std::array<uint8_t, 12> write_command = {
-            kE22CommandWritePersistent,
-            kE22RegisterStart,
-            kE22RegisterCount,
-            0x00,
-            0x00,
-            0x00,
-            config.reg0,
-            config.reg1,
-            config.channel,
-            config.option,
-            0x00,
-            0x00,
-        };
-
-        set_uart_module_mode(false);
-        if (!wait_for_uart_aux_ready(kUartCommandTimeoutMs)) {
-            detail = "config_aux_timeout";
-            set_uart_module_mode(true);
-            return false;
-        }
-
-        uart_flush_input(kLoRaUartPort);
-        const int written = uart_write_bytes(kLoRaUartPort,
-                                             reinterpret_cast<const char *>(write_command.data()),
-                                             write_command.size());
-        if (written != static_cast<int>(write_command.size())) {
-            detail = std::string("config_write_short written=") + std::to_string(written) +
-                     " expected=" + std::to_string(write_command.size());
-            set_uart_module_mode(true);
-            return false;
-        }
-        if (uart_wait_tx_done(kLoRaUartPort, pdMS_TO_TICKS(kUartCommandTimeoutMs)) != ESP_OK) {
-            detail = "config_tx_wait_failed";
-            set_uart_module_mode(true);
-            return false;
-        }
-        // Positive link test: the module must echo back at least one byte within
-        // a tight window. If nothing arrives the link is broken in either direction
-        // (TX not reaching module, or RX not coming back from module). The full
-        // response is validated below with uart_read_exact.
-        bool rx_started = false;
-        const int64_t rx_deadline_us =
-            esp_timer_get_time() + static_cast<int64_t>(kUartCommandTimeoutMs) * 1000;
-        size_t buffered = 0;
-        while (esp_timer_get_time() < rx_deadline_us) {
-            if (uart_get_buffered_data_len(kLoRaUartPort, &buffered) == ESP_OK && buffered > 0) {
-                rx_started = true;
-                break;
-            }
-            esp_rom_delay_us(500);
-        }
-        if (!rx_started) {
-            detail = std::string("config_no_response timeout_ms=") +
-                     std::to_string(kUartCommandTimeoutMs);
-            set_uart_module_mode(true);
-            return false;
-        }
-        if (!wait_for_uart_aux_ready(kUartCommandTimeoutMs)) {
-            detail = "config_aux_timeout_after_write";
-            set_uart_module_mode(true);
-            return false;
-        }
-
-        std::array<uint8_t, 12> response = {};
-        const esp_err_t read_err = uart_read_exact(response.data(), response.size(), kUartCommandTimeoutMs);
-
-        set_uart_module_mode(true);
-        const bool normal_mode_ready = wait_for_uart_aux_ready(kUartCommandTimeoutMs);
-        uart_flush_input(kLoRaUartPort);
-
-        if (read_err != ESP_OK) {
-            detail = std::string("config_response_") + esp_err_to_name(read_err);
-            return false;
-        }
-        std::array<uint8_t, 12> read_style_response = write_command;
-        read_style_response[0] = kE22CommandReadRegisters;
-        if ((response != write_command) && (response != read_style_response)) {
-            detail = std::string("config_response_mismatch actual=") +
-                     format_hex_bytes(response.data(), response.size());
-            return false;
-        }
-        if (!normal_mode_ready) {
-            detail = "normal_mode_aux_timeout";
-            return false;
-        }
-
-        return true;
+        return stored_state.settings.radio_module != RadioModule::E22_400T22S ||
+               check_e22_config_locked(false, detail) == ESP_OK;
     }
 
     bool try_self_test_recover_e22_uart_pins_locked(std::string &detail)
     {
-        if ((stored_state.settings.radio_module != RadioModule::E22_400T22S) || !uart_ready) {
+        if (!self_test_running || !self_test_allow_uart_autodetect ||
+            (stored_state.settings.radio_module != RadioModule::E22_400T22S) || !uart_ready) {
             detail = "uart_pin_autodetect_unavailable";
             return false;
         }
 
         const int8_t original_tx_gpio = stored_state.settings.uart_tx_gpio;
         const int8_t original_rx_gpio = stored_state.settings.uart_rx_gpio;
+        // Never drive the default pair when the user has wired other pins.
+        if (!((original_tx_gpio == 30 && original_rx_gpio == 31) ||
+              (original_tx_gpio == 31 && original_rx_gpio == 30))) {
+            detail = "uart_pin_autodetect_custom_map";
+            return false;
+        }
         const std::array<std::pair<int8_t, int8_t>, 2> candidates = {{{30, 31}, {31, 30}}};
 
         auto restore_runtime_uart = [&](int8_t tx_gpio, int8_t rx_gpio) {
@@ -5612,12 +5499,14 @@ struct LoRaMeshApp::Impl {
     {
         std::unique_ptr<PendingModuleCommandContext> request(static_cast<PendingModuleCommandContext *>(context));
         if ((request == nullptr) || (request->impl == nullptr)) {
+            request.reset();
             vTaskDelete(nullptr);
             return;
         }
 
         Impl *impl = request->impl;
         (void)impl->run_module_command(request->command_text);
+        request.reset();
 
         bsp_display_lock(0);
         (void)lv_async_call(&Impl::refresh_ui_async, impl);
@@ -6029,8 +5918,11 @@ struct LoRaMeshApp::Impl {
             return false;
         }
 
-        (void)std::fwrite(line.data(), 1, line.size(), file);
-        std::fclose(file);
+        const bool written = std::fwrite(line.data(), 1, line.size(), file) == line.size();
+        if (std::fclose(file) != 0 || !written) {
+            append_log("Chat history writer: incomplete append");
+            return false;
+        }
         return true;
     }
 
@@ -6050,6 +5942,7 @@ struct LoRaMeshApp::Impl {
             if (!impl->pending_history_writes.empty()) {
                 write_request = std::move(impl->pending_history_writes.front());
                 impl->pending_history_writes.pop_front();
+                impl->active_history_write_path = write_request.first;
             } else if (impl->history_write_stop) {
                 impl->history_write_task = nullptr;
                 should_stop = true;
@@ -6058,6 +5951,9 @@ struct LoRaMeshApp::Impl {
 
             if (!write_request.first.empty()) {
                 (void)impl->flush_conversation_history_write(write_request.first, write_request.second);
+                impl->lock();
+                impl->active_history_write_path.clear();
+                impl->unlock();
                 continue;
             }
 
@@ -6093,7 +5989,7 @@ struct LoRaMeshApp::Impl {
         return true;
     }
 
-    void append_conversation_history_deferred_locked(const ConversationEntry &entry)
+    void append_conversation_history_deferred_locked(ConversationEntry &entry)
     {
         if (!ensure_history_write_task_locked()) {
             return;
@@ -6101,6 +5997,7 @@ struct LoRaMeshApp::Impl {
 
         pending_history_writes.emplace_back(conversation_history_path(entry.conversation_id),
                                             build_conversation_history_line_locked(entry));
+        entry.history_queued = true;
         xTaskNotifyGive(history_write_task);
     }
 
@@ -6117,7 +6014,7 @@ struct LoRaMeshApp::Impl {
         return meta;
     }
 
-    void append_conversation_history_locked(const ConversationEntry &entry)
+    void append_conversation_history_locked(ConversationEntry &entry)
     {
         if (entry.conversation_id.empty()) {
             return;
@@ -6217,7 +6114,23 @@ struct LoRaMeshApp::Impl {
             return;
         }
 
-        std::vector<ConversationEntry> loaded_entries;
+        // Later records for the same message update its original position.
+        // Author and direction prevent unrelated senders from sharing an ID.
+        std::deque<ConversationEntry> loaded_entries;
+        const auto replay = [&loaded_entries](ConversationEntry entry) {
+            auto existing = std::find_if(loaded_entries.rbegin(), loaded_entries.rend(), [&entry](const ConversationEntry &candidate) {
+                return candidate.message_id == entry.message_id && candidate.outgoing == entry.outgoing &&
+                       candidate.author_id == entry.author_id;
+            });
+            if (existing != loaded_entries.rend()) {
+                *existing = std::move(entry);
+            } else {
+                if (loaded_entries.size() == kMaxConversationMessages) {
+                    loaded_entries.pop_front();
+                }
+                loaded_entries.push_back(std::move(entry));
+            }
+        };
         size_t loaded_index = 0;
         char line[kChatHistoryLineBytes] = {};
         while (std::fgets(line, sizeof(line), file) != nullptr) {
@@ -6305,7 +6218,8 @@ struct LoRaMeshApp::Impl {
 
             jc4880::lora_mesh::DeliveryState parsed_delivery_state = jc4880::lora_mesh::DeliveryState::None;
             if (delivery_state == "pending_tx") {
-                parsed_delivery_state = jc4880::lora_mesh::DeliveryState::PendingTx;
+                // Older firmware persisted an in-flight retry without its worker.
+                parsed_delivery_state = jc4880::lora_mesh::DeliveryState::SentToRadio;
             } else if (delivery_state == "sent") {
                 parsed_delivery_state = jc4880::lora_mesh::DeliveryState::SentToRadio;
             } else if (delivery_state == "delivered") {
@@ -6317,9 +6231,12 @@ struct LoRaMeshApp::Impl {
             int64_t last_delivery_attempt_ms = 0;
             if (!last_delivery_attempt_ms_text.empty()) {
                 last_delivery_attempt_ms = std::strtoll(last_delivery_attempt_ms_text.c_str(), nullptr, 10);
+                if (last_delivery_attempt_ms > esp_timer_get_time() / 1000) {
+                    last_delivery_attempt_ms = 0; // Uptime restarted since this record.
+                }
             }
 
-            loaded_entries.push_back(ConversationEntry{.conversation_id = conversation_id,
+            replay(ConversationEntry{.conversation_id = conversation_id,
                                                        .message_id = message_id,
                                                        .text = text,
                                                        .meta = author + "  " + timestamp,
@@ -6331,9 +6248,26 @@ struct LoRaMeshApp::Impl {
                                                        .history_timestamp = timestamp,
                                                        .delivery_state = parsed_delivery_state,
                                                        .last_delivery_attempt_ms = last_delivery_attempt_ms,
-                                                       .outgoing = outgoing});
+                                                       .outgoing = outgoing,
+                                                       .history_queued = true});
         }
-        std::fclose(file);
+        const bool read_ok = !std::ferror(file);
+        if (std::fclose(file) != 0 || !read_ok) {
+            return;
+        }
+
+        // The writer releases the app mutex during I/O. Opening a chat in that
+        // interval must not replace a pending send or a fresh ACK with stale data.
+        const bool writes_pending = active_history_write_path == path ||
+            std::any_of(pending_history_writes.begin(), pending_history_writes.end(),
+                        [&path](const auto &request) { return request.first == path; });
+        for (const auto &entry : conversation) {
+            if (entry.conversation_id == conversation_id &&
+                (writes_pending || entry.transmit_pending || entry.transmit_failed ||
+                 entry.remaining_retries != 0 || !entry.delivery_id.empty())) {
+                replay(entry);
+            }
+        }
 
         conversation.erase(std::remove_if(conversation.begin(),
                                           conversation.end(),
@@ -6396,6 +6330,7 @@ struct LoRaMeshApp::Impl {
             bubble_meta = stored_state.identity.display_name.empty() ? stored_state.identity.device_id : stored_state.identity.display_name;
             pending_token = stage_pending_message_edit_locked(conversation_id,
                                                               edited_message_id,
+                                                              message_id,
                                                               bubble_text,
                                                               quoted_message_id,
                                                               quoted_preview);
@@ -6546,10 +6481,10 @@ struct LoRaMeshApp::Impl {
         if (passed) {
             passed = probe_e22_config_link_locked(detail);
         }
-        if (passed) {
+        if (passed && stored_state.settings.radio_module != RadioModule::E22_400T22S) {
             passed = send_uart_self_test_probe_locked(detail);
         }
-        if (!passed && self_test_allow_uart_autodetect && uart_ok &&
+        if (!passed && self_test_running && self_test_allow_uart_autodetect && uart_ok &&
             (stored_state.settings.radio_module == RadioModule::E22_400T22S)) {
             std::string recovery_detail;
             if (try_self_test_recover_e22_uart_pins_locked(recovery_detail)) {
@@ -7044,6 +6979,9 @@ struct LoRaMeshApp::Impl {
             return ESP_OK;
         }
 
+        ESP_RETURN_ON_FALSE(has_pin(RadioPinRole::Mode0) && has_pin(RadioPinRole::Mode1) &&
+                                has_pin(RadioPinRole::UartTx) && has_pin(RadioPinRole::UartRx),
+                            ESP_ERR_INVALID_ARG, kTag, "Incomplete LoRa UART pin mapping");
         uint64_t output_mask = 0;
         output_mask |= (1ULL << gpio_for_role(RadioPinRole::Mode0));
         output_mask |= (1ULL << gpio_for_role(RadioPinRole::Mode1));
@@ -7087,55 +7025,27 @@ struct LoRaMeshApp::Impl {
             ESP_RETURN_ON_ERROR(uart_param_config(kLoRaUartPort, &config), kTag, "uart param config failed");
         }
 
-        const int8_t configured_tx_gpio = stored_state.settings.uart_tx_gpio;
-        const int8_t configured_rx_gpio = stored_state.settings.uart_rx_gpio;
-        auto try_uart_pin_pair = [&](int8_t tx_gpio, int8_t rx_gpio) -> esp_err_t {
-            ESP_RETURN_ON_ERROR(uart_set_pin(kLoRaUartPort,
-                                             tx_gpio,
-                                             rx_gpio,
-                                             UART_PIN_NO_CHANGE,
-                                             UART_PIN_NO_CHANGE),
-                                kTag,
-                                "uart pin config failed");
+        const int8_t tx_gpio = stored_state.settings.uart_tx_gpio;
+        const int8_t rx_gpio = stored_state.settings.uart_rx_gpio;
+        ESP_RETURN_ON_ERROR(uart_set_pin(kLoRaUartPort, tx_gpio, rx_gpio, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE),
+                            kTag, "uart pin config failed");
+        ESP_LOGI(kTag,
+                 "LoRa UART pin map TX=%d RX=%d AUX=%d M0=%d M1=%d NRST=%d module=%s",
+                 tx_gpio,
+                 rx_gpio,
+                 has_pin(RadioPinRole::Aux) ? gpio_for_role(RadioPinRole::Aux) : -1,
+                 has_pin(RadioPinRole::Mode0) ? gpio_for_role(RadioPinRole::Mode0) : -1,
+                 has_pin(RadioPinRole::Mode1) ? gpio_for_role(RadioPinRole::Mode1) : -1,
+                 has_pin(RadioPinRole::Reset) ? gpio_for_role(RadioPinRole::Reset) : -1,
+                 radio_module_name(stored_state.settings.radio_module));
 
-            ESP_LOGI(kTag,
-                     "LoRa UART pin map TX=%d RX=%d AUX=%d M0=%d M1=%d NRST=%d module=%s",
-                     tx_gpio,
-                     rx_gpio,
-                     has_pin(RadioPinRole::Aux) ? gpio_for_role(RadioPinRole::Aux) : -1,
-                     has_pin(RadioPinRole::Mode0) ? gpio_for_role(RadioPinRole::Mode0) : -1,
-                     has_pin(RadioPinRole::Mode1) ? gpio_for_role(RadioPinRole::Mode1) : -1,
-                     has_pin(RadioPinRole::Reset) ? gpio_for_role(RadioPinRole::Reset) : -1,
-                     radio_module_name(stored_state.settings.radio_module));
-
-            set_uart_module_mode(true);
-            if (has_pin(RadioPinRole::Reset)) {
-                gpio_set_level(gpio_for_role(RadioPinRole::Reset), 1);
-            }
-            ESP_RETURN_ON_ERROR(reset_radio(), kTag, "uart radio reset failed");
-            return sync_e22_400t22s_config_locked();
-        };
-
-        esp_err_t uart_sync_err = try_uart_pin_pair(configured_tx_gpio, configured_rx_gpio);
-        if ((uart_sync_err == ESP_ERR_TIMEOUT) &&
-            (stored_state.settings.radio_module == RadioModule::E22_400T22S)) {
-            ESP_LOGW(kTag,
-                     "E22 config sync unavailable on UART; continuing with existing pin map TX=%d RX=%d",
-                     stored_state.settings.uart_tx_gpio,
-                     stored_state.settings.uart_rx_gpio);
-            trace_event("E22 config sync unavailable; using existing UART settings");
-            uart_sync_err = ESP_OK;
-        }
-        ESP_RETURN_ON_ERROR(uart_sync_err, kTag, "e22 config sync failed");
         set_uart_module_mode(true);
-        ESP_RETURN_ON_FALSE(wait_for_uart_aux_ready(kUartCommandTimeoutMs), ESP_ERR_TIMEOUT, kTag, "uart normal mode wait failed");
         ESP_RETURN_ON_ERROR(uart_set_baudrate(kLoRaUartPort, e22_runtime_uart_baud_rate(stored_state.settings)),
-                    kTag,
-                    "uart runtime baud setup failed");
-        uart_flush_input(kLoRaUartPort);
+                            kTag, "uart runtime baud setup failed");
+        ESP_RETURN_ON_ERROR(reset_radio(), kTag, "uart radio reset failed");
+        ESP_RETURN_ON_ERROR(uart_flush_input(kLoRaUartPort), kTag, "uart receive prep failed");
         uart_rx_bytes.clear();
-        ESP_RETURN_ON_ERROR(start_receive_locked(), kTag, "uart receive prep failed");
-        radio_ready = true;
+        // ensure_radio_ready() verifies the link before publishing readiness.
         return ESP_OK;
     }
 
@@ -7162,9 +7072,15 @@ struct LoRaMeshApp::Impl {
     bool ensure_radio_ready()
     {
         lock();
+        const TaskHandle_t caller = xTaskGetCurrentTaskHandle();
+        if (settings_apply_pending || (self_test_running && (self_test_task != caller)) ||
+            ((startup_task != nullptr) && (startup_task != caller) && (rx_task != caller))) {
+            unlock();
+            return false;
+        }
         if (!stored_state.settings.radio_enabled) {
             status_text = "Device disabled. Please enable radio in Device Settings.";
-            append_line_capped(log_text, "Device disabled. Please enable radio in Device Settings.");
+            append_line_capped(log_text, status_text);
             unlock();
             return false;
         }
@@ -7172,56 +7088,53 @@ struct LoRaMeshApp::Impl {
             unlock();
             return true;
         }
-        unlock();
 
-        const esp_err_t err = init_radio_locked();
-        if (err != ESP_OK) {
+        // Serialize UART configuration with TX and the receiver. Neither worker
+        // may consume the register response or transmit while M1 is high.
+        const bool uart_module = !radio_module_uses_spi(stored_state.settings.radio_module);
+        if (!uart_module) {
+            unlock();
+        }
+        esp_err_t err = init_radio_locked();
+        if (!uart_module) {
             lock();
+        } else {
+            std::string detail;
+            if (err == ESP_OK) {
+                if (stored_state.settings.radio_module == RadioModule::E22_400T22S) {
+                    err = check_e22_config_locked(true, detail);
+                } else if (!validate_uart_link_locked(detail)) {
+                    err = ESP_FAIL;
+                }
+            }
+            self_test_ran = true;
+            self_test_ok = err == ESP_OK;
+            self_test_summary = std::string(self_test_ok ? "PASS startup " : "FAIL startup ") +
+                                (detail.empty() ? esp_err_to_name(err) : detail);
+        }
+
+        if (err != ESP_OK) {
+            if (uart_module && uart_ready) {
+                deinit_radio_locked();
+            }
             if (self_test_running && self_test_stop_requested) {
                 self_test_summary = "Mode: stopped while preparing radio";
                 status_text = "LoRa self-test stopped";
-                unlock();
-                return false;
+            } else {
+                status_text = std::string("LoRa init failed: ") +
+                              (uart_module ? self_test_summary : esp_err_to_name(err));
+                append_line_capped(log_text, status_text);
             }
-            const std::string error_text = std::string("LoRa init failed: ") + esp_err_to_name(err);
-            status_text = error_text;
-            append_line_capped(log_text, error_text);
             unlock();
             return false;
         }
 
-        if (!radio_module_uses_spi(stored_state.settings.radio_module)) {
-            lock();
-            std::string uart_detail;
-            const bool uart_valid = validate_uart_link_locked(uart_detail);
-            if (uart_valid) {
-                self_test_ran = true;
-                self_test_ok = true;
-                if (!uart_detail.empty()) {
-                    self_test_summary = std::string("PASS startup ") + uart_detail;
-                }
-            } else {
-                self_test_ran = true;
-                self_test_ok = false;
-                self_test_summary = std::string("FAIL startup ") +
-                                    (uart_detail.empty() ? std::string("transparent UART module not ready") : uart_detail);
-                const std::string error_text = std::string("LoRa init failed: ") + self_test_summary;
-                status_text = error_text;
-                append_line_capped(log_text, error_text);
-            }
-            unlock();
-            if (!uart_valid) {
-                return false;
-            }
-        }
-
-        bool send_hello = false;
-        lock();
+        radio_ready = true;
         status_text = "LoRa radio ready on configured mesh channel";
         append_line_capped(log_text, "Radio ready; listening for mesh traffic");
-        if (!hello_sent) {
+        const bool send_hello = !hello_sent && !self_test_running;
+        if (send_hello) {
             hello_sent = true;
-            send_hello = true;
         }
         save_state_if_needed_locked();
         unlock();
@@ -7229,15 +7142,18 @@ struct LoRaMeshApp::Impl {
         if (send_hello) {
             (void)send_presence_without_mutex(true);
         }
-
-        if (rx_task == nullptr) {
+        // An active self-test owns RX and restarts it once its probe finishes.
+        lock();
+        if (!self_test_running && !settings_apply_pending && stored_state.settings.radio_enabled && (rx_task == nullptr)) {
             rx_task_stop = false;
             if (!create_task_prefer_psram(&Impl::rx_task_entry, "lora_mesh_rx", kRxTaskStack, this, kRxTaskPriority, &rx_task)) {
-                set_status("Failed to start LoRa receive task");
+                deinit_radio_locked();
+                status_text = "Failed to start LoRa receive task";
+                unlock();
                 return false;
             }
         }
-
+        unlock();
         return true;
     }
 
@@ -7248,6 +7164,21 @@ struct LoRaMeshApp::Impl {
             impl->rx_task_loop();
         }
         vTaskDelete(nullptr);
+    }
+
+    uint16_t allocate_sequence()
+    {
+        // Reserve zero for old firmware, which wrote the length over the
+        // low half of its 32-bit sequence before sending.
+        if (++next_sequence == 0) {
+            ++next_sequence;
+        }
+        return next_sequence;
+    }
+
+    size_t max_payload_bytes() const
+    {
+        return radio_module_uses_spi(stored_state.settings.radio_module) ? kMaxSpiPayloadBytes : kMaxUartPayloadBytes;
     }
 
     void remember_frame(uint32_t origin, uint32_t sequence)
@@ -7265,11 +7196,11 @@ struct LoRaMeshApp::Impl {
 
     bool encode_frame(const MeshFrame &frame, std::vector<uint8_t> &bytes) const
     {
-        if (frame.payload.empty() || (frame.payload.size() > kMaxPayloadBytes)) {
+        if (frame.payload.empty() || (frame.payload.size() > max_payload_bytes())) {
             return false;
         }
 
-        bytes.assign(18 + frame.payload.size(), 0);
+        bytes.assign(kFrameHeaderBytes + frame.payload.size(), 0);
         bytes[0] = kMeshMagic0;
         bytes[1] = kMeshMagic1;
         bytes[2] = kMeshVersion;
@@ -7278,20 +7209,20 @@ struct LoRaMeshApp::Impl {
         bytes[5] = 0x00;
         write_u32_be(bytes.data() + 6, frame.origin);
         write_u32_be(bytes.data() + 10, frame.sender);
-        write_u32_be(bytes.data() + 14, frame.sequence);
-        write_u16_be(bytes.data() + 18 - 2, static_cast<uint16_t>(frame.payload.size()));
-        std::memcpy(bytes.data() + 18, frame.payload.data(), frame.payload.size());
+        write_u16_be(bytes.data() + 14, static_cast<uint16_t>(frame.sequence));
+        write_u16_be(bytes.data() + 16, static_cast<uint16_t>(frame.payload.size()));
+        std::memcpy(bytes.data() + kFrameHeaderBytes, frame.payload.data(), frame.payload.size());
         return true;
     }
 
     bool decode_frame(const uint8_t *data, size_t length, MeshFrame &frame) const
     {
-        if ((data == nullptr) || (length < 18) || (data[0] != kMeshMagic0) || (data[1] != kMeshMagic1) || (data[2] != kMeshVersion)) {
+        if ((data == nullptr) || (length < kFrameHeaderBytes) || (data[0] != kMeshMagic0) || (data[1] != kMeshMagic1) || (data[2] != kMeshVersion)) {
             return false;
         }
 
         const uint16_t payload_length = read_u16_be(data + 16);
-        if ((18U + payload_length) != length || (payload_length == 0) || (payload_length > kMaxPayloadBytes)) {
+        if ((kFrameHeaderBytes + payload_length) != length || (payload_length == 0) || (payload_length > max_payload_bytes())) {
             return false;
         }
 
@@ -7299,14 +7230,14 @@ struct LoRaMeshApp::Impl {
         frame.flags = data[4];
         frame.origin = read_u32_be(data + 6);
         frame.sender = read_u32_be(data + 10);
-        frame.sequence = read_u32_be(data + 14);
-        frame.payload.assign(reinterpret_cast<const char *>(data + 18), payload_length);
+        frame.sequence = read_u16_be(data + 14);
+        frame.payload.assign(reinterpret_cast<const char *>(data + kFrameHeaderBytes), payload_length);
         return true;
     }
 
     void process_uart_rx_bytes_locked()
     {
-        while (uart_rx_bytes.size() >= 18) {
+        while (uart_rx_bytes.size() >= kFrameHeaderBytes) {
             auto magic = std::find(uart_rx_bytes.begin(), uart_rx_bytes.end(), kMeshMagic0);
             if (magic == uart_rx_bytes.end()) {
                 uart_rx_bytes.clear();
@@ -7316,27 +7247,33 @@ struct LoRaMeshApp::Impl {
                 uart_rx_bytes.erase(uart_rx_bytes.begin(), magic);
             }
 
-            if (uart_rx_bytes.size() < 2) {
+            if (uart_rx_bytes.size() < 3) {
                 return;
             }
 
-            if (uart_rx_bytes[1] != kMeshMagic1) {
+            if (uart_rx_bytes[1] != kMeshMagic1 || uart_rx_bytes[2] != kMeshVersion) {
                 uart_rx_bytes.erase(uart_rx_bytes.begin());
                 continue;
             }
 
-            if (uart_rx_bytes.size() < 18) {
+            if (uart_rx_bytes.size() < kFrameHeaderBytes) {
                 return;
             }
 
             const uint16_t payload_length = read_u16_be(uart_rx_bytes.data() + 16);
-            const size_t frame_length = 18U + payload_length;
-            append_line_capped(log_text,
-                               std::string("UART frame candidate buffer=") + std::to_string(uart_rx_bytes.size()) +
-                                   " payload_len=" + std::to_string(payload_length) +
-                                   " frame_len=" + std::to_string(frame_length));
-            if ((payload_length == 0U) || (payload_length > kMaxPayloadBytes)) {
+            const size_t frame_length = kFrameHeaderBytes + payload_length;
+            if ((payload_length == 0U) || (payload_length > kMaxUartPayloadBytes)) {
                 uart_rx_bytes.erase(uart_rx_bytes.begin());
+                ++drop_count;
+                continue;
+            }
+            // A lost RF sub-packet must not consume the next valid frame.
+            // The binary version byte cannot occur in a printable JSON body.
+            static constexpr uint8_t marker[] = {kMeshMagic0, kMeshMagic1, kMeshVersion};
+            const auto next = std::search(uart_rx_bytes.begin() + kFrameHeaderBytes,
+                                          uart_rx_bytes.end(), std::begin(marker), std::end(marker));
+            if (next != uart_rx_bytes.end() && static_cast<size_t>(next - uart_rx_bytes.begin()) < frame_length) {
+                uart_rx_bytes.erase(uart_rx_bytes.begin(), next);
                 ++drop_count;
                 continue;
             }
@@ -7364,11 +7301,7 @@ struct LoRaMeshApp::Impl {
         std::vector<uint8_t> bytes;
         if (!encode_frame(frame, bytes)) {
             last_tx_diagnostic = std::string("payload_len=") + std::to_string(frame.payload.size()) +
-                                 " max_payload=" + std::to_string(kMaxPayloadBytes);
-            return false;
-        }
-        if (bytes.size() > 0xFF) {
-            last_tx_diagnostic = std::string("frame_len=") + std::to_string(bytes.size()) + " max_frame=255";
+                                 " max_payload=" + std::to_string(max_payload_bytes());
             return false;
         }
         append_line_capped(log_text,
@@ -7391,7 +7324,6 @@ struct LoRaMeshApp::Impl {
                 last_tx_diagnostic = std::string("uart_aux_busy_before_tx len=") + std::to_string(uart_bytes.size());
                 return false;
             }
-            uart_flush_input(kLoRaUartPort);
             const int written = uart_write_bytes(kLoRaUartPort,
                                                  reinterpret_cast<const char *>(uart_bytes.data()),
                                                  static_cast<uint32_t>(uart_bytes.size()));
@@ -7400,21 +7332,22 @@ struct LoRaMeshApp::Impl {
                                      " expected=" + std::to_string(uart_bytes.size());
                 return false;
             }
-            if (uart_wait_tx_done(kLoRaUartPort, pdMS_TO_TICKS(kUartTxCompleteTimeoutMs)) != ESP_OK) {
+            const uint32_t tx_timeout = kUartTxCompleteTimeoutMs +
+                                        (uart_bytes.size() * 10000U) / e22_runtime_uart_baud_rate(stored_state.settings);
+            if (uart_wait_tx_done(kLoRaUartPort, pdMS_TO_TICKS(tx_timeout)) != ESP_OK) {
                 last_tx_diagnostic = std::string("uart_tx_done_timeout len=") + std::to_string(bytes.size());
                 return false;
             }
-            // Positive ack: AUX must drop LOW once the module starts buffering/transmitting
-            // our payload. If it never drops, our TX line is not reaching the module's RXD.
+            // AUX reports local buffering, not peer delivery. With multi-packet
+            // writes its low pulse can finish before the last UART byte.
             if (!wait_for_uart_aux_busy(kUartAuxBusyTimeoutMs)) {
-                last_tx_diagnostic = std::string("uart_aux_never_busy len=") + std::to_string(bytes.size()) +
-                                     " timeout_ms=" + std::to_string(kUartAuxBusyTimeoutMs);
-                return false;
+                append_line_capped(log_text, "UART sent without observed AUX pulse");
             }
-            esp_rom_delay_us(kUartFrameGapMs * 1000U);
-            if (!wait_for_uart_aux_ready(kUartTxCompleteTimeoutMs)) {
+            vTaskDelay(pdMS_TO_TICKS(kUartFrameGapMs));
+            const uint32_t aux_timeout = uart_bytes.size() > 240 ? 6000 : kUartTxCompleteTimeoutMs;
+            if (!wait_for_uart_aux_ready(aux_timeout)) {
                 last_tx_diagnostic = std::string("uart_aux_timeout_after_tx len=") + std::to_string(uart_bytes.size()) +
-                                     " timeout_ms=" + std::to_string(kUartTxCompleteTimeoutMs);
+                                     " timeout_ms=" + std::to_string(aux_timeout);
                 return false;
             }
             last_tx_irq_status = 0xFFFF;
@@ -7602,6 +7535,8 @@ struct LoRaMeshApp::Impl {
 
         MeshPacket packet = {};
         std::string encoded_public_payload = payload;
+        PeerInfo *private_peer = nullptr;
+        jc4880::lora_mesh::RatchetState pending_ratchet;
         packet.sender_id = stored_state.identity.device_id;
         packet.sender_name = stored_state.identity.display_name;
         packet.timestamp_ms = esp_timer_get_time() / 1000;
@@ -7682,7 +7617,9 @@ struct LoRaMeshApp::Impl {
                 set_status(edit_existing ? "Private chat edit send failed" : "Private chat encryption failed");
                 return false;
             }
-            const bool encrypted_ok = jc4880::lora_mesh::cryptoRatchetEncrypt(peer->ratchet,
+            private_peer = peer;
+            pending_ratchet = peer->ratchet;
+            const bool encrypted_ok = jc4880::lora_mesh::cryptoRatchetEncrypt(pending_ratchet,
                                                                               private_payload,
                                                                               packet.nonce_hex,
                                                                               packet.payload,
@@ -7703,7 +7640,6 @@ struct LoRaMeshApp::Impl {
                 return false;
             }
             append_line_capped(log_text, "[P2P] private message encrypted");
-            state_dirty = true;
         }
         if ((packet.kind == PacketKind::PublicChat) && stored_state.settings.public_chat_encryption) {
             packet.encrypted = true;
@@ -7726,10 +7662,23 @@ struct LoRaMeshApp::Impl {
                 set_status("Public chat encryption failed");
                 return false;
             }
-        } else {
+        } else if (packet.kind == PacketKind::PublicChat) {
             packet.payload = encoded_public_payload;
         }
-        const bool ok = send_packet_locked(packet, nullptr, bubble_meta);
+        bool too_long = false;
+        const bool ok = send_packet_locked(packet, nullptr, bubble_meta, &too_long);
+        if (too_long && private_peer != nullptr) {
+            for (auto &entry : conversation) {
+                if (entry.pending_token == pending_token && pending_token != 0) {
+                    entry.remaining_retries = 0;
+                    break;
+                }
+            }
+        }
+        if (ok && private_peer != nullptr) {
+            private_peer->ratchet = std::move(pending_ratchet);
+            state_dirty = true;
+        }
         settle_pending_outgoing_message_locked(pending_token,
                                                conversation_id,
                                                bubble_text,
@@ -7763,15 +7712,32 @@ struct LoRaMeshApp::Impl {
             return;
         }
 
-        if (has_seen_frame(frame.origin, frame.sequence)) {
+        uint32_t dedup_id = frame.sequence;
+        if (dedup_id == 0) {
+            // A legacy peer may use sequence zero for every frame. Distinguish
+            // different payloads but continue suppressing relayed copies.
+            dedup_id = 2166136261U;
+            for (unsigned char byte : frame.payload) {
+                dedup_id = (dedup_id ^ byte) * 16777619U;
+            }
+            dedup_id |= 0x80000000U;
+        }
+        if (has_seen_frame(frame.origin, dedup_id)) {
             return;
         }
 
-        remember_frame(frame.origin, frame.sequence);
+        remember_frame(frame.origin, dedup_id);
         ++rx_count;
 
         MeshPacket packet = {};
          if (!jc4880::lora_mesh::decode_mesh_packet(frame.payload, packet)) {
+             // Never expose or forward a malformed encrypted envelope as chat.
+             const auto first = frame.payload.find_first_not_of(" \t\r\n");
+             if (first == std::string::npos || frame.payload[first] == '{') {
+                 ++drop_count;
+                 append_line_capped(log_text, "Dropped invalid mesh envelope");
+                 return;
+             }
              std::ostringstream stream;
              stream << "RX legacy " << format_node_id(frame.origin)
                  << " via " << format_node_id(frame.sender)
@@ -8082,8 +8048,7 @@ struct LoRaMeshApp::Impl {
                     break;
                 }
                 const int64_t now_ms = esp_timer_get_time() / 1000;
-                if (packet.msg_id.empty() || has_recent_id_locked(recent_private_message_ids, packet.msg_id, now_ms)) {
-                    append_line_capped(log_text, "Dropped duplicate private packet");
+                if (packet.msg_id.empty()) {
                     break;
                 }
                 PeerInfo *peer = find_peer_locked(packet.sender_id);
@@ -8093,7 +8058,7 @@ struct LoRaMeshApp::Impl {
                     break;
                 }
                 std::string private_payload;
-                if (packet.message_number != peer->ratchet.recv_msg_no) {
+                if (!packet.encrypted || packet.message_number < peer->ratchet.recv_msg_no) {
                     ++drop_count;
                     append_line_capped(log_text, "[P2P] private message out of order");
                     break;
@@ -8128,7 +8093,18 @@ struct LoRaMeshApp::Impl {
                     append_line_capped(log_text, "Dropped private packet: invalid payload");
                     break;
                 }
-                remember_recent_id_locked(recent_private_message_ids, packet.msg_id, now_ms, kRecentPrivateMessageRetentionMs);
+                if (private_seq != packet.msg_id) {
+                    ++drop_count;
+                    append_line_capped(log_text, "Dropped private packet: message ID mismatch");
+                    break;
+                }
+                // A lost receipt causes an authenticated retry with a fresh
+                // message key. Confirm it without displaying the text twice.
+                const std::string receipt_key = packet.sender_id + "/" + private_seq;
+                if (has_recent_id_locked(recent_private_message_ids, receipt_key, now_ms)) {
+                    (void)send_private_delivery_receipt_locked(packet.sender_id, peer->public_key_hex, private_seq);
+                    break;
+                }
                 const std::string resolved_preview = resolve_reply_preview_locked(packet.sender_id, quoted_message_id, quoted_preview);
                 const std::string display_text = std::string("[private] ") + text;
                 if (!edited_message_id.empty()) {
@@ -8138,7 +8114,9 @@ struct LoRaMeshApp::Impl {
                                                            quoted_message_id,
                                                            resolved_preview,
                                                            packet.sender_id)) {
+                        remember_recent_id_locked(recent_private_message_ids, receipt_key, now_ms, kRecentPrivateMessageRetentionMs);
                         status_text = "Private message edited";
+                        (void)send_private_delivery_receipt_locked(packet.sender_id, peer->public_key_hex, packet.msg_id);
                         if (should_notify_conversation_locked(packet.sender_id)) {
                             play_chat_feedback_sound(BSP_EXTRA_AUDIO_SYSTEM_SOUND_MESSAGE_RECEIVED);
                         }
@@ -8147,6 +8125,7 @@ struct LoRaMeshApp::Impl {
                     }
                     break;
                 }
+                remember_recent_id_locked(recent_private_message_ids, receipt_key, now_ms, kRecentPrivateMessageRetentionMs);
                 push_conversation_locked(packet.sender_id,
                                          display_text,
                                          make_message_meta_locked(peer->display_name.empty() ? peer->device_id : peer->display_name),
@@ -8172,6 +8151,16 @@ struct LoRaMeshApp::Impl {
                 status_text = "Peer status updated";
                 break;
             case PacketKind::Ack:
+                if (packet.receipt_type == "link_test") {
+                    // One-hop diagnostic. No automatic reply, chat entry or pairing.
+                    const bool large = packet.payload.size() == 320;
+                    if (packet.target_id == stored_state.identity.device_id && packet.msg_id.size() == 16 &&
+                        packet.payload == std::string(large ? 320 : 16, 'X')) {
+                        append_line_capped(log_text, "Link test received token=" + packet.msg_id +
+                                                     (large ? " size=long" : " size=short"));
+                    }
+                    return;
+                }
                 remember_peer_activity_locked(packet.sender_id, packet.sender_name, packet.public_key_hex, false);
                 if ((packet.target_id == stored_state.identity.device_id) &&
                     (packet.receipt_type == "private_delivered") &&
@@ -8298,8 +8287,8 @@ struct LoRaMeshApp::Impl {
         lock();
         (void)stop_receive_locked();
         set_rf_idle();
-        unlock();
         rx_task = nullptr;
+        unlock();
     }
 
     void refresh_ui()
@@ -9054,7 +9043,6 @@ struct LoRaMeshApp::Impl {
 
         composer = lv_obj_create(chat_panel);
         lv_obj_set_width(composer, LV_PCT(100));
-        chat_status_label = nullptr;
         lv_obj_set_height(composer, LV_SIZE_CONTENT);
         lv_obj_set_style_border_width(composer, 0, 0);
         lv_obj_set_style_radius(composer, 18, 0);
@@ -9117,6 +9105,7 @@ struct LoRaMeshApp::Impl {
         chat_panel = nullptr;
         settings_panel = nullptr;
         chat_title_label = nullptr;
+        chat_status_label = nullptr;
         message_list = nullptr;
         composer = nullptr;
         input = nullptr;
@@ -9195,6 +9184,12 @@ bool LoRaMeshApp::init()
              _impl->stored_state.identity.device_id.c_str());
     // At boot a disabled radio owns no pins. Its saved UART mapping can
     // overlap the live joystick I2C bus and analog inputs.
+    if (_impl->stored_state.settings.radio_enabled && local_controller_active()) {
+        // Older settings can enable both owners. Leave the local controller
+        // intact until the operator enables LoRa through Device Settings.
+        _impl->stored_state.settings.radio_enabled = false;
+        ESP_LOGW(kTag, "Local controller owns the shared pins, skipping LoRa startup");
+    }
     if (_impl->stored_state.settings.radio_enabled) {
         _impl->apply_saved_gpio_owner_state(true);
     }
@@ -9207,12 +9202,7 @@ bool LoRaMeshApp::run()
         return false;
     }
 
-    if (!jc4880::lora_mesh::load_stored_state(_impl->stored_state)) {
-        _impl->append_log("Failed to reload persisted LoRa mesh state on app open; using cached state");
-    }
-    for (PeerInfo &peer : _impl->stored_state.peers) {
-        peer.presence = jc4880::lora_mesh::PeerPresence::Unknown;
-    }
+    // Background RX owns the live peers and pairing counters while the UI is closed.
     _impl->lock();
     _impl->trace_event_locked("App run requested");
     _impl->show_targets_locked();
@@ -9248,7 +9238,8 @@ bool LoRaMeshApp::run()
     }
     _impl->ui_timer = lv_timer_create(Impl::on_ui_timer, kUiTickMs, _impl);
     _impl->lock();
-    if (radio_enabled && !_impl->radio_ready && (_impl->startup_task == nullptr)) {
+    if (radio_enabled && !_impl->settings_apply_pending && !_impl->self_test_running &&
+        !_impl->radio_ready && (_impl->startup_task == nullptr)) {
         _impl->start_startup_task_locked();
     }
     _impl->unlock();
@@ -9261,13 +9252,8 @@ bool LoRaMeshApp::startBackgroundIfEnabled()
         return false;
     }
 
-    StoredState loaded_state = {};
-    if (!jc4880::lora_mesh::load_stored_state(loaded_state)) {
-        return false;
-    }
-
+    // init() has already loaded the configuration and checked pin ownership.
     _impl->lock();
-    _impl->stored_state = loaded_state;
     const bool should_start = _impl->stored_state.settings.radio_enabled && !_impl->radio_ready && (_impl->startup_task == nullptr);
     if (should_start) {
         _impl->trace_event_locked("Boot requested background LoRa startup");
@@ -9329,17 +9315,23 @@ bool LoRaMeshApp::applyStoredSettingsFromSettings(bool run_self_test)
     if (!jc4880::lora_mesh::load_stored_state(state)) {
         return false;
     }
-    for (PeerInfo &peer : state.peers) {
-        peer.presence = jc4880::lora_mesh::PeerPresence::Unknown;
+    if (state.settings.radio_enabled && local_controller_active()) {
+        return false;
     }
-
     _impl->lock();
-    const bool runtime_active = (_impl->root != nullptr) && (_impl->ui_timer != nullptr) && !_impl->ui_paused;
-    _impl->stored_state = state;
+    // Transmit and diagnostic workers may be between an RX stop and restart.
+    // Never wait for them here: they take the display lock before exiting.
+    if ((_impl->module_command_task != nullptr) || (_impl->send_task != nullptr) ||
+        (_impl->delivery_retry_task != nullptr) || (_impl->unpair_task != nullptr)) {
+        _impl->trace_event_locked("Radio busy; retry settings after transmission or diagnostics");
+        _impl->unlock();
+        return false;
+    }
+    _impl->pending_radio_settings = std::move(state.settings);
+    _impl->pending_radio_display_name = std::move(state.identity.display_name);
     _impl->pending_self_test_on_next_open = false;
     _impl->trace_event_locked(run_self_test ? "Settings applied; restarting runtime for self-test"
                                             : "Settings applied; refreshing runtime");
-    _impl->apply_saved_gpio_owner_state(_impl->stored_state.settings.radio_enabled);
     const bool started = _impl->start_settings_apply_task_locked(run_self_test);
     _impl->unlock();
     return started;
@@ -9716,6 +9708,29 @@ bool LoRaMeshApp::debugSendModuleCommandVisible(const std::string &command)
     return _impl->start_module_command_task(command);
 }
 
+std::string LoRaMeshApp::debugSendLinkTest(const std::string &target, bool large)
+{
+    if (!_impl || target.size() != 8 || !std::all_of(target.begin(), target.end(),
+            [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+        return {};
+    }
+    MeshPacket packet = {};
+    _impl->lock();
+    packet.sender_id = _impl->stored_state.identity.device_id;
+    const bool ready = _impl->radio_ready && !_impl->self_test_running && _impl->stored_state.settings.radio_enabled;
+    _impl->unlock();
+    if (!ready || target == packet.sender_id) {
+        return {};
+    }
+    packet.kind = PacketKind::Ack;
+    packet.target_id = target;
+    packet.ttl = 1;
+    packet.receipt_type = "link_test";
+    packet.msg_id = jc4880::lora_mesh::cryptoGenerateNonceHex(8);
+    packet.payload.assign(large ? 320 : 16, 'X');
+    return _impl->send_control_packet(packet) ? packet.msg_id : std::string{};
+}
+
 std::string LoRaMeshApp::debugDescribeState() const
 {
     if (_impl == nullptr) {
@@ -9739,8 +9754,14 @@ std::string LoRaMeshApp::debugDescribeState() const
     size_t conversation_count = 0;
     bool root_ready = false;
     bool rx_task_ready = false;
+    std::string local_id;
+    uint32_t tx = 0, rx = 0, dropped = 0;
 
     _impl->lock();
+    local_id = _impl->stored_state.identity.device_id;
+    tx = _impl->tx_count;
+    rx = _impl->rx_count;
+    dropped = _impl->drop_count;
     status = _impl->status_text;
     self_test = _impl->self_test_summary;
     selected_chat = _impl->selected_conversation_id;
@@ -9762,6 +9783,7 @@ std::string LoRaMeshApp::debugDescribeState() const
 
     std::ostringstream stream;
     stream << "view=" << view_mode_name(view_mode)
+           << " local_id=" << local_id << " tx_count=" << tx << " rx_count=" << rx << " dropped=" << dropped
            << " root=" << (root_ready ? "yes" : "no")
            << " startup_started=" << (startup_started ? "yes" : "no")
            << " startup_complete=" << (startup_complete ? "yes" : "no")
@@ -9798,6 +9820,7 @@ std::vector<std::string> LoRaMeshApp::debugListPeerSummaries() const
         std::ostringstream stream;
         stream << peer.device_id << " name=\"" << (peer.display_name.empty() ? peer.device_id : peer.display_name)
                << "\" presence=" << jc4880::lora_mesh::presence_name(peer.presence)
+               << " paired=" << ((peer.trusted && peer.ratchet.initialized) ? "yes" : "no")
                << " rssi=" << peer.last_rssi
                << " snr=" << peer.last_snr;
         lines.push_back(stream.str());

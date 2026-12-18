@@ -33,6 +33,7 @@ public:
     bool debugStopSelfTestVisible();
     bool debugSendCommonMessageVisible(const std::string &message);
     bool debugSendPeerMessage(const std::string &peer_id, const std::string &message);
+    std::string debugSendLinkTest(const std::string &target, bool large);
     bool debugSendPairRequest(const std::string &target_name);
     bool debugAcceptPairRequest(const std::string &pair_id);
     bool debugSendModuleCommandVisible(const std::string &command);

@@ -8,16 +8,18 @@ Firmware for the **480 × 800 JC4880P443C_I_W touchscreen**. The ESP32-P4 runs t
   <img src="docs/startup.gif" width="336" alt="ELMA-IoT MIE startup sequence decoded from the firmware">
 </p>
 
-## Install 1.5.1
+## Install 1.5.2
 
 Choose the image for the processor you are updating. The P4 and C6 have separate flash layouts.
 
 | File ending | Use |
 | --- | --- |
-| `_v1.5.1_ota.bin` | P4 application update through **Settings → Firmware** on ELMA-IoT builds |
-| `_W_v1.5.1_full_flash.zip` | P4 installation over USB, including the bootloader and partition table |
-| `_C6_v1.5.1_full_flash.zip` | C6 installation via its own serial connection |
-| `_C6_v1.5.1_merged.bin` | Complete C6 image for flashing at offset `0x0` |
+| `_v1.5.2_ota.bin` | P4 application update through **Settings → Firmware** on ELMA-IoT builds |
+| `_W_v1.5.2_full_flash.zip` | P4 installation over USB, including the bootloader and partition table |
+| `_C6_v1.5.2_full_flash.zip` | C6 installation via its own serial connection |
+| `_C6_v1.5.2_merged.bin` | Complete C6 image for flashing at offset `0x0` |
+
+**LoRa Mesh users should update both P4 boards before sending private messages.** Earlier versions could replace the encrypted payload with the original text during transmission. Version 1.5.2 fixes that error and recovers existing pairings after missed packets. The C6 firmware is unchanged.
 
 **Migrating from ESP32P4_Remote 1.4.2?** Use USB for the first installation. The previous firmware checks a different project name and GitHub repository. Full flashing replaces OTA metadata and SPIFFS contents. Back up local files first. The P4 layout uses 16 MB of flash, two `0x7D0000` app slots, NVS, a crash dump partition and 128 KiB of SPIFFS.
 
@@ -31,6 +33,7 @@ The C6 uses ESP-Hosted 2.12.3. Use the [C6 instructions](docs/hardware.md#esp32-
 
 ## What changed
 
+- Version 1.5.2 verifies the E22-400T22S configuration at startup and receives messages split across radio packets. Delivery receipts preserve earlier chat history. See the [two-board LoRa test](docs/hardware.md#lora-mesh).
 - Version 1.5.1 keeps the C6 Wi-Fi connection alive when a microSD mount fails. The gallery scans in the background while visible, and Music Player uses less stack when loading playlists. Only the P4 needs this update.
 - The ELMA-IoT logo plays the 2.175-second MIE sequence on startup. All 66 frames are embedded, so the animation works without a network or microSD card. The last frame stays visible until the launcher is ready.
 - The updater follows stable [ELMA-IoT releases](https://github.com/elma-iot/JC4880P443C_I_W/releases). It selects P4 files ending in `_ota.bin` and skips C6 images.
@@ -70,7 +73,7 @@ Use `idf.py menuconfig` → **JC4880 Modular Configuration** for launcher and fe
 idf.py -B build-media -D SDKCONFIG=sdkconfig.media -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.media" build
 ```
 
-To build the coprocessor, run `idf.py build` inside `coprocessor_c6/`. Its output is `build/network_adapter.bin`. From the repository root, run `./tools/package_current_release.ps1` after building both targets. Packages go into `release/v1.5.1/`.
+To build the coprocessor, run `idf.py build` inside `coprocessor_c6/`. Its output is `build/network_adapter.bin`. From the repository root, run `./tools/package_current_release.ps1` after building both targets. Packages go into `release/v1.5.2/`.
 
 ### Boot animation
 

@@ -798,19 +798,36 @@ bool readMcpStateLocked(uint16_t &state)
 
 void configureManualPinsLocked()
 {
-    std::array<int8_t, JC4880_JOYPAD_SPI_CONTROL_COUNT + kManualInterfaceGpioCount> currentPins = {};
-    size_t nextIndex = 0;
-    for (int8_t pin : s_config.manual_spi_gpio) {
-        currentPins[nextIndex++] = pin;
+    // Release shared JP1 resources before another peripheral takes the pins.
+    // Switching backends does not necessarily change the saved pin numbers.
+    if (s_config.backend != JC4880_JOYPAD_BACKEND_MANUAL) {
+        resetManualMcpLocked();
+        resetManualAdcLocked();
+        s_lastConfiguredPins.fill(-1);
+        s_cachedManualGameplayMask = 0;
+        s_cachedManualActionMask = 0;
+        return;
     }
-    for (int8_t pin : s_config.manual_resistive_gpio) {
-        currentPins[nextIndex++] = pin;
+
+    if (s_config.manual_mode != JC4880_JOYPAD_MANUAL_MODE_MCP23017 ||
+        !std::equal(s_lastMcpI2cPins.begin(), s_lastMcpI2cPins.end(), s_config.manual_mcp_i2c_gpio)) {
+        resetManualMcpLocked();
+    }
+
+    decltype(s_lastConfiguredPins) currentPins;
+    currentPins.fill(-1);
+    if (s_config.manual_mode == JC4880_JOYPAD_MANUAL_MODE_SPI) {
+        std::copy_n(s_config.manual_spi_gpio, JC4880_JOYPAD_SPI_CONTROL_COUNT, currentPins.begin());
+    } else {
+        std::copy_n(s_config.manual_resistive_gpio, kManualInterfaceGpioCount,
+                    currentPins.begin() + JC4880_JOYPAD_SPI_CONTROL_COUNT);
     }
 
     if (currentPins == s_lastConfiguredPins) {
         return;
     }
 
+    resetManualAdcLocked();
     for (size_t index = 0; index < JC4880_JOYPAD_SPI_CONTROL_COUNT; ++index) {
         configurePinInput(currentPins[index]);
     }
@@ -818,8 +835,6 @@ void configureManualPinsLocked()
         configureAnalogInput(currentPins[index]);
     }
     s_lastConfiguredPins = currentPins;
-    resetManualAdcLocked();
-    resetManualMcpLocked();
 }
 
 uint32_t mapTargetToGameplayMask(uint8_t target)
@@ -1175,6 +1190,7 @@ void loadConfigLocked()
 bool saveConfigLocked()
 {
     sanitizeConfig(s_config);
+    configureManualPinsLocked();
 
     nvs_handle_t handle = 0;
     if (nvs_open(kNvsNamespace, NVS_READWRITE, &handle) != ESP_OK) {
@@ -1197,7 +1213,6 @@ bool saveConfigLocked()
     ok = ok && (nvs_commit(handle) == ESP_OK);
 
     nvs_close(handle);
-    configureManualPinsLocked();
     return ok;
 }
 } // namespace

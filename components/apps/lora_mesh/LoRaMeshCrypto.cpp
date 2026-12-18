@@ -686,17 +686,22 @@ bool cryptoRatchetEncrypt(RatchetState &state,
                           std::string &auth_hex,
                           uint32_t &message_number)
 {
-    if (!state.initialized) {
+    if (!state.initialized || state.send_msg_no == UINT32_MAX) {
         return false;
     }
     std::array<uint8_t, kSha256Bytes> message_key = {};
-    if (!advance_chain_key(state.send_chain_key, "msg", message_key)) {
+    auto chain = state.send_chain_key;
+    if (!advance_chain_key(chain, "msg", message_key)) {
         return false;
     }
     nonce_hex = cryptoGenerateNonceHex(24U);
+    if (!cryptoEncryptSymmetric(bytes_to_hex(message_key.data(), message_key.size()), nonce_hex, plaintext, cipher_hex, auth_hex)) {
+        return false;
+    }
+    state.send_chain_key = chain;
     message_number = state.send_msg_no;
     ++state.send_msg_no;
-    return cryptoEncryptSymmetric(bytes_to_hex(message_key.data(), message_key.size()), nonce_hex, plaintext, cipher_hex, auth_hex);
+    return true;
 }
 
 bool cryptoRatchetDecrypt(RatchetState &state,
@@ -706,15 +711,29 @@ bool cryptoRatchetDecrypt(RatchetState &state,
                           const std::string &auth_hex,
                           std::string &plaintext)
 {
-    if (!state.initialized || (message_number != state.recv_msg_no)) {
+    // RF delivery is lossy. Derive a bounded number of skipped keys locally,
+    // and commit the receive position only after the message authenticates.
+    // Older senders advanced the chain on each failed retry even when no
+    // frame fit on the wire. Allow a larger first authenticated sync only.
+    const uint32_t max_skipped = state.recv_msg_no == 0 ? 1024U : 32U;
+    if (!state.initialized || message_number < state.recv_msg_no || message_number == UINT32_MAX ||
+        message_number - state.recv_msg_no > max_skipped) {
         return false;
     }
     std::array<uint8_t, kSha256Bytes> message_key = {};
-    if (!advance_chain_key(state.recv_chain_key, "msg", message_key)) {
+    auto chain = state.recv_chain_key;
+    for (uint32_t i = state.recv_msg_no; i < message_number; ++i) {
+        if (!derive_key_bytes(array32_to_vector(chain), "next", chain)) {
+            return false;
+        }
+    }
+    if (!advance_chain_key(chain, "msg", message_key) ||
+        !cryptoDecryptSymmetric(bytes_to_hex(message_key.data(), message_key.size()), nonce_hex, cipher_hex, auth_hex, plaintext)) {
         return false;
     }
-    ++state.recv_msg_no;
-    return cryptoDecryptSymmetric(bytes_to_hex(message_key.data(), message_key.size()), nonce_hex, cipher_hex, auth_hex, plaintext);
+    state.recv_chain_key = chain;
+    state.recv_msg_no = message_number + 1;
+    return true;
 }
 
 bool cryptoComputeHmacHex(const std::string &key_material,

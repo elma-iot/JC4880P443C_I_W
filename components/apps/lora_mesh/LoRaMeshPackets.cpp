@@ -1,5 +1,7 @@
 #include "LoRaMeshPackets.hpp"
 
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include "cJSON.h"
@@ -58,7 +60,8 @@ bool hex_to_bytes(const std::string &hex, std::vector<uint8_t> &bytes)
 
 std::string bytes_to_hex(const uint8_t *data, size_t size)
 {
-    static constexpr char kHexDigits[] = "0123456789abcdef";
+    // LoRaMeshCrypto authenticates the textual hex, so case is significant.
+    static constexpr char kHexDigits[] = "0123456789ABCDEF";
 
     std::string hex;
     hex.reserve(size * 2U);
@@ -78,7 +81,8 @@ std::string hex_to_base64(const std::string &hex)
     }
 
     std::string encoded;
-    encoded.resize(((bytes.size() + 2U) / 3U) * 4U);
+    // mbedTLS writes a trailing NUL which is excluded from output_length.
+    encoded.resize(((bytes.size() + 2U) / 3U) * 4U + 1U);
     size_t output_length = 0;
     if (mbedtls_base64_encode(reinterpret_cast<unsigned char *>(encoded.data()),
                               encoded.size(),
@@ -93,7 +97,7 @@ std::string hex_to_base64(const std::string &hex)
 
 std::string base64_to_hex(const std::string &encoded)
 {
-    if (encoded.empty()) {
+    if (encoded.empty() || (encoded.size() % 4U) != 0U || encoded.find_first_of(" \r\n\t") != std::string::npos) {
         return std::string();
     }
 
@@ -110,11 +114,13 @@ std::string base64_to_hex(const std::string &encoded)
     return bytes_to_hex(decoded.data(), decoded.size());
 }
 
-void add_string(cJSON *object, const char *key, const std::string &value)
+bool add_base64(cJSON *object, const char *key, const std::string &hex)
 {
-    if (!value.empty()) {
-        cJSON_AddStringToObject(object, key, value.c_str());
+    if (hex.empty()) {
+        return true;
     }
+    const std::string encoded = hex_to_base64(hex);
+    return !encoded.empty() && cJSON_AddStringToObject(object, key, encoded.c_str()) != nullptr;
 }
 
 std::string read_string(const cJSON *object, const char *key)
@@ -141,91 +147,128 @@ const cJSON *get_item_alias(const cJSON *object, const char *short_key, const ch
     return item;
 }
 
+bool read_hex_field(const cJSON *root, const char *compact, const char *key, const char *legacy, std::string &hex)
+{
+    const cJSON *binary = cJSON_GetObjectItemCaseSensitive(root, compact);
+    if (binary != nullptr) {
+        if (!cJSON_IsString(binary) || !binary->valuestring) {
+            return false;
+        }
+        hex = base64_to_hex(binary->valuestring);
+        return !hex.empty();
+    }
+
+    const cJSON *item = get_item_alias(root, key, legacy);
+    if (item == nullptr) {
+        return true;
+    }
+    if (!cJSON_IsString(item) || !item->valuestring) {
+        return false;
+    }
+    std::vector<uint8_t> bytes;
+    if (!hex_to_bytes(item->valuestring, bytes)) {
+        return false;
+    }
+    hex = bytes_to_hex(bytes.data(), bytes.size());
+    return true;
+}
+
+template <typename T>
+bool read_unsigned(const cJSON *item, T &dest, double maximum)
+{
+    if (item == nullptr) {
+        return true;
+    }
+    // cJSON's valueint saturates at INT_MAX. Decode the unsigned counter via valuedouble.
+    if (!cJSON_IsNumber(item) || !(item->valuedouble >= 0 && item->valuedouble <= maximum)) {
+        return false;
+    }
+    dest = static_cast<T>(item->valuedouble);
+    return static_cast<double>(dest) == item->valuedouble;
+}
+
 } // namespace
 
 bool encode_mesh_packet(const MeshPacket &packet, std::string &encoded)
 {
-    cJSON *root = cJSON_CreateObject();
-    if (root == nullptr) {
+    const bool control = is_pair_control_packet(packet.kind);
+    const bool private_chat = packet.kind == PacketKind::PrivateChat;
+    if (packet.sender_id.empty() || (packet.pair_id.empty() && (control || packet.msg_id.empty()))) {
+        return false;
+    }
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> object(cJSON_CreateObject(), cJSON_Delete);
+    cJSON *root = object.get();
+    if (!root) {
         return false;
     }
 
-    const bool pair_control_packet = is_pair_control_packet(packet.kind);
-    const bool compact_private_packet = packet.kind == PacketKind::PrivateChat;
-    const bool compact_encrypted_packet = packet.encrypted && !pair_control_packet;
-
-    add_string(root, "k", packet_kind_name(packet.kind));
-    add_string(root, "sid", packet.sender_id);
-    if (!pair_control_packet && !compact_private_packet) {
-        add_string(root, "sn", packet.sender_name);
+    const auto add = [root](const char *key, const std::string &value) {
+        return value.empty() || (value.find('\0') == std::string::npos &&
+                                 cJSON_AddStringToObject(root, key, value.c_str()) != nullptr);
+    };
+    if (!add("k", packet_kind_name(packet.kind)) || !add("sid", packet.sender_id) ||
+        (!control && !private_chat && !add("sn", packet.sender_name)) ||
+        !add("tid", packet.target_id) || !add("pid", packet.pair_id) || !add("cid", packet.chat_id)) {
+        return false;
     }
-    if ((packet.kind != PacketKind::PairRequest) || !packet.target_id.empty()) {
-        add_string(root, "tid", packet.target_id);
+    if (!control && (!add("m", packet.msg_id) ||
+                     !cJSON_AddNumberToObject(root, "ts", static_cast<double>(packet.timestamp_ms)) ||
+                     !cJSON_AddNumberToObject(root, "t", packet.ttl) ||
+                     !cJSON_AddBoolToObject(root, "e", packet.encrypted))) {
+        return false;
     }
-    add_string(root, "pid", packet.pair_id);
-    add_string(root, "cid", packet.chat_id);
-    if (!pair_control_packet) {
-        add_string(root, "m", packet.msg_id);
-        cJSON_AddNumberToObject(root, "ts", static_cast<double>(packet.timestamp_ms));
-        cJSON_AddNumberToObject(root, "t", packet.ttl);
-        cJSON_AddBoolToObject(root, "e", packet.encrypted);
+    if (private_chat && packet.message_number != 0U &&
+        !cJSON_AddNumberToObject(root, "mn", static_cast<double>(packet.message_number))) {
+        return false;
     }
-    if ((packet.kind == PacketKind::PrivateChat) && (packet.message_number != 0U)) {
-        cJSON_AddNumberToObject(root, "mn", static_cast<double>(packet.message_number));
+    if (!add("rt", packet.receipt_type) || !add("rm", packet.receipt_message_id)) {
+        return false;
     }
-    add_string(root, "rt", packet.receipt_type);
-    add_string(root, "rm", packet.receipt_message_id);
-    if (pair_control_packet) {
-        add_string(root, "p", packet.payload);
-        add_string(root, "n", packet.nonce_hex);
-        const std::string auth_base64 = hex_to_base64(packet.auth_hex);
-        const std::string public_key_base64 = hex_to_base64(packet.public_key_hex);
-        const std::string ephemeral_public_key_base64 = hex_to_base64(packet.ephemeral_public_key_hex);
-        const std::string target_public_key_base64 = hex_to_base64(packet.target_public_key_hex);
-        add_string(root, auth_base64.empty() ? "a" : "a64", auth_base64.empty() ? packet.auth_hex : auth_base64);
-        add_string(root, public_key_base64.empty() ? "pk" : "pk64", public_key_base64.empty() ? packet.public_key_hex : public_key_base64);
-        add_string(root, ephemeral_public_key_base64.empty() ? "epk" : "epk64",
-                   ephemeral_public_key_base64.empty() ? packet.ephemeral_public_key_hex : ephemeral_public_key_base64);
-        add_string(root, target_public_key_base64.empty() ? "tpk" : "tpk64",
-                   target_public_key_base64.empty() ? packet.target_public_key_hex : target_public_key_base64);
-    } else {
-        if (compact_encrypted_packet) {
-            const std::string payload_base64 = hex_to_base64(packet.payload);
-            const std::string nonce_base64 = hex_to_base64(packet.nonce_hex);
-            const std::string auth_base64 = hex_to_base64(packet.auth_hex);
-            add_string(root, payload_base64.empty() ? "p" : "p64", payload_base64.empty() ? packet.payload : payload_base64);
-            add_string(root, nonce_base64.empty() ? "n" : "n64", nonce_base64.empty() ? packet.nonce_hex : nonce_base64);
-            add_string(root, auth_base64.empty() ? "a" : "a64", auth_base64.empty() ? packet.auth_hex : auth_base64);
-        } else {
-            add_string(root, "p", packet.payload);
-            add_string(root, "n", packet.nonce_hex);
-            add_string(root, "a", packet.auth_hex);
+    if (control) {
+        if (!add("p", packet.payload) || !add("n", packet.nonce_hex) ||
+            !add_base64(root, "a64", packet.auth_hex) || !add_base64(root, "pk64", packet.public_key_hex) ||
+            !add_base64(root, "epk64", packet.ephemeral_public_key_hex) ||
+            !add_base64(root, "tpk64", packet.target_public_key_hex)) {
+            return false;
         }
-        if (!compact_private_packet) {
-            add_string(root, "pk", packet.public_key_hex);
-            add_string(root, "epk", packet.ephemeral_public_key_hex);
-            add_string(root, "tpk", packet.target_public_key_hex);
+    } else {
+        if (packet.encrypted) {
+            // Never fall back to writing arbitrary plaintext into an encrypted packet.
+            if (packet.payload.empty() || packet.nonce_hex.empty() || packet.auth_hex.empty() ||
+                !add_base64(root, "p64", packet.payload) || !add_base64(root, "n64", packet.nonce_hex) ||
+                !add_base64(root, "a64", packet.auth_hex)) {
+                return false;
+            }
+        } else if (!add("p", packet.payload) || !add("n", packet.nonce_hex) || !add("a", packet.auth_hex)) {
+            return false;
+        }
+        if (!private_chat && (!add("pk", packet.public_key_hex) || !add("epk", packet.ephemeral_public_key_hex) ||
+                              !add("tpk", packet.target_public_key_hex))) {
+            return false;
         }
     }
 
     char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (json == nullptr) {
+    if (!json) {
         return false;
     }
-
     encoded.assign(json);
     cJSON_free(json);
     return true;
 }
 
-bool decode_mesh_packet(const std::string &encoded, MeshPacket &packet)
+bool decode_mesh_packet(const std::string &encoded, MeshPacket &output)
 {
-    cJSON *root = cJSON_Parse(encoded.c_str());
-    if (root == nullptr) {
+    if (encoded.find('\0') != std::string::npos) {
         return false;
     }
-
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> object(
+        cJSON_ParseWithOpts(encoded.c_str(), nullptr, true), cJSON_Delete);
+    const cJSON *root = object.get();
+    if (!cJSON_IsObject(root)) {
+        return false;
+    }
+    MeshPacket packet;
     const std::string kind = read_string_alias(root, "k", "kind");
     if (kind == "public_chat") {
         packet.kind = PacketKind::PublicChat;
@@ -248,7 +291,6 @@ bool decode_mesh_packet(const std::string &encoded, MeshPacket &packet)
     } else if (kind == "presence") {
         packet.kind = PacketKind::Presence;
     } else {
-        cJSON_Delete(root);
         return false;
     }
 
@@ -260,51 +302,43 @@ bool decode_mesh_packet(const std::string &encoded, MeshPacket &packet)
     packet.msg_id = read_string_alias(root, "m", "msg_id");
     packet.receipt_type = read_string_alias(root, "rt", "receipt_type");
     packet.receipt_message_id = read_string_alias(root, "rm", "receipt_message_id");
-    const std::string payload_base64 = read_string(root, "p64");
-    packet.payload = payload_base64.empty() ? read_string_alias(root, "p", "payload") : base64_to_hex(payload_base64);
-    const std::string nonce_base64 = read_string(root, "n64");
-    packet.nonce_hex = nonce_base64.empty() ? read_string_alias(root, "n", "nonce") : base64_to_hex(nonce_base64);
-    if (is_pair_control_packet(packet.kind)) {
-        const std::string auth_base64 = read_string(root, "a64");
-        const std::string public_key_base64 = read_string(root, "pk64");
-        const std::string ephemeral_public_key_base64 = read_string(root, "epk64");
-        const std::string target_public_key_base64 = read_string(root, "tpk64");
-        packet.auth_hex = auth_base64.empty() ? read_string_alias(root, "a", "auth") : base64_to_hex(auth_base64);
-        packet.public_key_hex = public_key_base64.empty() ? read_string_alias(root, "pk", "public_key") : base64_to_hex(public_key_base64);
-        packet.ephemeral_public_key_hex = ephemeral_public_key_base64.empty() ? read_string_alias(root, "epk", "ephemeral_public_key") : base64_to_hex(ephemeral_public_key_base64);
-        packet.target_public_key_hex = target_public_key_base64.empty() ? read_string_alias(root, "tpk", "target_public_key") : base64_to_hex(target_public_key_base64);
-    } else {
-        const std::string auth_base64 = read_string(root, "a64");
-        packet.auth_hex = auth_base64.empty() ? read_string_alias(root, "a", "auth") : base64_to_hex(auth_base64);
-        packet.public_key_hex = read_string_alias(root, "pk", "public_key");
-        packet.ephemeral_public_key_hex = read_string_alias(root, "epk", "ephemeral_public_key");
-        packet.target_public_key_hex = read_string_alias(root, "tpk", "target_public_key");
-    }
-
-    if (packet.msg_id.empty() && !packet.pair_id.empty() && is_pair_control_packet(packet.kind)) {
+    if (packet.msg_id.empty() && is_pair_control_packet(packet.kind)) {
         packet.msg_id = packet.pair_id;
     }
-
-    const cJSON *timestamp = get_item_alias(root, "ts", "timestamp");
-    if (cJSON_IsNumber(timestamp)) {
-        packet.timestamp_ms = static_cast<int64_t>(timestamp->valuedouble);
-    }
-
-    const cJSON *ttl = get_item_alias(root, "t", "ttl");
-    if (cJSON_IsNumber(ttl)) {
-        packet.ttl = static_cast<uint8_t>(ttl->valueint);
-    }
-
-    const cJSON *message_number = get_item_alias(root, "mn", "message_number");
-    if (cJSON_IsNumber(message_number)) {
-        packet.message_number = static_cast<uint32_t>(message_number->valueint);
+    // Older unpair ACKs identify the exchange by pair_id alone.
+    if (packet.sender_id.empty() || (packet.msg_id.empty() && packet.pair_id.empty())) {
+        return false;
     }
 
     const cJSON *encrypted = get_item_alias(root, "e", "encrypted");
+    if ((encrypted && !cJSON_IsBool(encrypted)) ||
+        !read_unsigned(get_item_alias(root, "ts", "timestamp"), packet.timestamp_ms, 9007199254740991.0) ||
+        !read_unsigned(get_item_alias(root, "t", "ttl"), packet.ttl, UINT8_MAX) ||
+        !read_unsigned(get_item_alias(root, "mn", "message_number"), packet.message_number, UINT32_MAX)) {
+        return false;
+    }
     packet.encrypted = cJSON_IsTrue(encrypted);
+    if (!read_hex_field(root, "n64", "n", "nonce", packet.nonce_hex) ||
+        !read_hex_field(root, "a64", "a", "auth", packet.auth_hex) ||
+        !read_hex_field(root, "pk64", "pk", "public_key", packet.public_key_hex) ||
+        !read_hex_field(root, "epk64", "epk", "ephemeral_public_key", packet.ephemeral_public_key_hex) ||
+        !read_hex_field(root, "tpk64", "tpk", "target_public_key", packet.target_public_key_hex)) {
+        return false;
+    }
+    if (packet.encrypted) {
+        if (!read_hex_field(root, "p64", "p", "payload", packet.payload) ||
+            packet.payload.empty() || packet.nonce_hex.empty() || packet.auth_hex.empty()) {
+            return false;
+        }
+    } else {
+        if (cJSON_GetObjectItemCaseSensitive(root, "p64")) {
+            return false;
+        }
+        packet.payload = read_string_alias(root, "p", "payload");
+    }
 
-    cJSON_Delete(root);
-    return !packet.sender_id.empty() && (!packet.msg_id.empty() || !packet.pair_id.empty());
+    output = std::move(packet);
+    return true;
 }
 
 } // namespace jc4880::lora_mesh

@@ -51,6 +51,33 @@ From the project root, run `python tools/joypad_layout/server.py` with Pillow in
 
 ![Joypad layout configurator](../User_Manual/webconfigurator.jpg)
 
+## LoRa Mesh
+
+LoRa Mesh exchanges messages between devices running compatible ELMA-IoT firmware. It uses its own packet format. It has no Meshtastic, MeshCore, LoRaWAN or internet gateway support.
+
+1. Update the P4 on **both boards** before using private chat. Keep your existing pairing for the first test.
+2. In Device Settings select **E22-400T22S** and enable LoRa. The tested P4 connections were TX 30, RX 31, M0 51, M1 29 and AUX 33. Cross the UART signals between the board and module. Local Controller shares these pins. Use Settings to switch between them.
+3. Match channel, air data rate, address, network ID and transmission mode on both radios. The tested configuration used transparent mode, channel 23, 2.4 kbps and 9600 baud UART. Use frequencies and power allowed at your location. The app verifies the module and applies temporary settings at startup, preserving its network ID and hardware encryption keys.
+4. Check `lora.status` on both USB consoles at 115200 baud. Look for `radio_ready=yes` and `rx_task=set`. Close the consoles before starting the Python test.
+
+With Python and pyserial installed, substitute the two P4 ports in this command.
+
+```powershell
+python tools/serial_lora.py COM3 COM4
+```
+
+The test transmits two short packets and one long packet in each direction. It checks each token on the receiving board without opening a chat or changing pairings. Use a paired conversation to check private message delivery separately. A receipt means that the peer acknowledged the message. It does not indicate that a person read it.
+
+Private messages can retry up to three times during the current session while the app is active. Reopening stored history after a reboot does not resend messages. Chat files under `/radio/chats` contain readable text and can include earlier revisions of a message. Keep cards and serial captures private.
+
+The [native tests](../tests/lora_packets/CMakeLists.txt) exercise packet encoding, pairing, skipped counters, tampering and replay. Run them with a host C++ compiler and `IDF_PATH` pointing to ESP-IDF 5.5.4.
+
+```powershell
+cmake -S tests/lora_packets -B build/lora_packets
+cmake --build build/lora_packets --config Release
+ctest --test-dir build/lora_packets -C Release --output-on-failure
+```
+
 ## Upstream components
 
 - [Espressif ESP-Brookesia](https://github.com/espressif/esp-brookesia) and [LVGL](https://github.com/lvgl/lvgl) provide the launcher and interface.

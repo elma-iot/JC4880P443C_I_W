@@ -48,6 +48,7 @@
 #include "elma_boot.hpp"
 #include "driver/gpio.h"
 #include "lora_mesh/LoRaMeshStorage.hpp"
+#include "joypad_runtime.h"
 #include "LoRaPinProfile.hpp"
 #include "storage_access.h"
 #include "system_ui_service.h"
@@ -1428,6 +1429,7 @@ static void print_serial_command_help(void)
 
 #if CONFIG_JC4880_APP_LORA_MESH
     printf("[serial]   lora.status\r\n");
+    printf("[serial]   lora.test <target_id> short|long\r\n");
     printf("[serial]   lora.pinmap.show\r\n");
     printf("[serial]   lora.pinmap.set tx=<gpio> rx=<gpio> m0=<gpio> m1=<gpio> aux=<gpio>\r\n");
     printf("[serial]   lora.module.set m22s|t22s|t22d\r\n");
@@ -2064,6 +2066,23 @@ static void handle_serial_command(const std::string &raw_command)
         return;
     }
 
+    if (command.rfind("lora.test ", 0) == 0) {
+        const std::string args = trim_copy(command.substr(10));
+        const auto space = args.find(' ');
+        const std::string size = space == std::string::npos ? "" : trim_copy(args.substr(space + 1));
+        if (!s_loraMeshApp || space != 8 || (size != "short" && size != "long")) {
+            printf("[lora] usage: lora.test <target_id> short|long\r\n");
+            return;
+        }
+        const std::string token = s_loraMeshApp->debugSendLinkTest(args.substr(0, space), size == "long");
+        if (token.empty()) {
+            printf("[lora] test failed\r\n");
+        } else {
+            printf("[lora] test sent token=%s\r\n", token.c_str());
+        }
+        return;
+    }
+
     if ((command == "lora.radio.on") || (command == "lora.radio.off")) {
         jc4880::lora_mesh::StoredState state = {};
         if (!jc4880::lora_mesh::load_stored_state(state)) {
@@ -2072,6 +2091,12 @@ static void handle_serial_command(const std::string &raw_command)
         }
 
         state.settings.radio_enabled = (command == "lora.radio.on");
+        jc4880_joypad_config_t controller = {};
+        if (state.settings.radio_enabled && jc4880_joypad_get_config(&controller) &&
+            controller.backend == JC4880_JOYPAD_BACKEND_MANUAL) {
+            printf("[lora] Local Controller active. Switch to LoRa in Device Settings.\r\n");
+            return;
+        }
         if (!jc4880::lora_mesh::save_stored_state(state)) {
             printf("[lora] failed to save radio state\r\n");
             return;

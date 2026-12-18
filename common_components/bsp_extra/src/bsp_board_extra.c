@@ -353,7 +353,7 @@ static esp_err_t audio_recover_output_path(void)
         }
     }
 
-    ret = bsp_extra_codec_set_fs_play(sample_rate, bits_per_sample, channel_mode);
+    ret = bsp_extra_codec_set_fs(sample_rate, bits_per_sample, channel_mode);
     if (ret != ESP_OK) {
         return ret;
     }
@@ -426,13 +426,7 @@ static inline int16_t audio_generate_notification_sample(uint32_t total_frames,
 
 static esp_err_t audio_player_clock_set(uint32_t rate, uint32_t bits_cfg, i2s_slot_mode_t ch)
 {
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-        s_audio_mix_state.sample_rate = rate;
-        s_audio_mix_state.bits_per_sample = bits_cfg;
-        s_audio_mix_state.channel_mode = ch;
-        audio_mix_unlock();
-    }
-
+    // TX and RX share an I2S clock. Compare against the last applied format.
     return bsp_extra_codec_set_fs(rate, bits_cfg, ch);
 }
 
@@ -636,9 +630,9 @@ static void audio_callback(audio_player_cb_ctx_t *ctx)
         }
 
         if (bsp_extra_codec_init() == ESP_OK) {
-            if (bsp_extra_codec_set_fs_play(CODEC_DEFAULT_SAMPLE_RATE,
-                                            CODEC_DEFAULT_BIT_WIDTH,
-                                            CODEC_DEFAULT_CHANNEL) != ESP_OK) {
+            if (bsp_extra_codec_set_fs(CODEC_DEFAULT_SAMPLE_RATE,
+                                       CODEC_DEFAULT_BIT_WIDTH,
+                                       CODEC_DEFAULT_CHANNEL) != ESP_OK) {
                 ESP_LOGW(TAG, "Failed to restore default playback format after player event %d", (int)ctx->audio_event);
             }
             if (bsp_extra_codec_mute_set(false) != ESP_OK) {
@@ -852,14 +846,19 @@ esp_err_t bsp_extra_codec_set_fs(uint32_t rate, uint32_t bits_cfg, i2s_slot_mode
         ret |= esp_codec_dev_set_in_gain(record_dev_handle, audio_mic_gain_level_to_codec_gain(s_mic_gain_level));
     }
 
-    s_codec_devices_open = (ret == ESP_OK);
-
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
+    if (ret == ESP_OK) {
+        if (!audio_mix_lock(pdMS_TO_TICKS(1000))) {
+            s_codec_devices_open = false;
+            return ESP_ERR_TIMEOUT;
+        }
         s_audio_mix_state.sample_rate = rate;
         s_audio_mix_state.bits_per_sample = bits_cfg;
         s_audio_mix_state.channel_mode = ch;
+        // Reapply the selected volume to the reopened output on the next write.
+        s_audio_mix_state.applied_output_volume = -1;
         audio_mix_unlock();
     }
+    s_codec_devices_open = (ret == ESP_OK);
 
     ESP_LOGI(TAG,"ret = 0x%x , %s",ret,strerror(ret));
     return ret;
@@ -982,10 +981,20 @@ int bsp_extra_audio_mic_gain_get_level(void)
 esp_err_t bsp_extra_audio_play_system_sound(bsp_extra_audio_system_sound_t sound)
 {
     const audio_notification_profile_t profile = audio_get_notification_profile(sound);
-    const bool media_playing = (audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING);
+    const audio_player_state_t player_state = audio_player_get_state();
+    const bool media_playing = (player_state == AUDIO_PLAYER_STATE_PLAYING);
     if (!media_playing) {
         ESP_RETURN_ON_ERROR(bsp_extra_codec_init(), TAG, "speaker codec init failed");
-        ESP_RETURN_ON_ERROR(bsp_extra_codec_set_fs_play(CODEC_DEFAULT_SAMPLE_RATE, CODEC_DEFAULT_BIT_WIDTH, CODEC_DEFAULT_CHANNEL),
+        uint32_t rate = CODEC_DEFAULT_SAMPLE_RATE;
+        if (player_state == AUDIO_PLAYER_STATE_PAUSE) {
+            // Resume continues decoding without another clock callback.
+            if (!audio_mix_lock(pdMS_TO_TICKS(1000))) {
+                return ESP_ERR_TIMEOUT;
+            }
+            rate = s_audio_mix_state.sample_rate;
+            audio_mix_unlock();
+        }
+        ESP_RETURN_ON_ERROR(bsp_extra_codec_set_fs_play(rate, CODEC_DEFAULT_BIT_WIDTH, CODEC_DEFAULT_CHANNEL),
                             TAG,
                             "Failed to prepare codec output path for notification");
         ESP_RETURN_ON_ERROR(bsp_extra_codec_mute_set(false), TAG, "Failed to unmute codec output");
@@ -995,11 +1004,12 @@ esp_err_t bsp_extra_audio_play_system_sound(bsp_extra_audio_system_sound_t sound
         return ESP_ERR_TIMEOUT;
     }
 
-    s_audio_mix_state.notification_total_frames = (CODEC_DEFAULT_SAMPLE_RATE * (uint32_t)profile.duration_ms) / 1000U;
+    const uint32_t notification_rate = s_audio_mix_state.sample_rate;
+    s_audio_mix_state.notification_total_frames = (notification_rate * (uint32_t)profile.duration_ms) / 1000U;
     s_audio_mix_state.notification_remaining_frames = s_audio_mix_state.notification_total_frames;
     s_audio_mix_state.notification_phase = 0.0f;
     s_audio_mix_state.notification_phase_step = (2.0f * (float)M_PI * (float)profile.frequency_hz) /
-                                               (float)CODEC_DEFAULT_SAMPLE_RATE;
+                                               (float)notification_rate;
     s_audio_mix_state.notification_amplitude = profile.amplitude;
     s_audio_mix_state.notification_active = s_audio_mix_state.notification_remaining_frames > 0;
 
@@ -1176,16 +1186,7 @@ esp_err_t bsp_extra_player_play_index(file_iterator_instance_t *instance, int in
     int retval = file_iterator_get_full_path_from_index(instance, index, filename, sizeof(filename));
     ESP_RETURN_ON_FALSE(retval != 0, ESP_FAIL, TAG, "file_iterator_get_full_path_from_index failed");
 
-    ESP_LOGI(TAG, "opening file '%s'", filename);
-    FILE *fp = fopen(filename, "rb");
-    ESP_RETURN_ON_FALSE(fp, ESP_FAIL, TAG, "unable to open file");
-
-    ESP_LOGI(TAG, "Playing '%s'", filename);
-    ESP_RETURN_ON_ERROR(audio_player_play_file(fp, filename), TAG, "audio_player_play_file failed");
-
-    audio_file_path_set(filename);
-
-    return ESP_OK;
+    return bsp_extra_player_play_file(filename);
 }
 
 esp_err_t bsp_extra_player_play_file(const char *file_path)
@@ -1195,7 +1196,13 @@ esp_err_t bsp_extra_player_play_file(const char *file_path)
     ESP_RETURN_ON_FALSE(fp, ESP_FAIL, TAG, "unable to open file");
 
     ESP_LOGI(TAG, "Playing '%s'", file_path);
-    ESP_RETURN_ON_ERROR(audio_player_play_file(fp, file_path), TAG, "audio_player_play_file failed");
+    const esp_err_t ret = audio_player_play_file(fp, file_path);
+    if (ret != ESP_OK) {
+        // Ownership transfers to the player only after a successful enqueue.
+        fclose(fp);
+        ESP_LOGE(TAG, "audio_player_play_file failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
 
     audio_file_path_set(file_path);
 

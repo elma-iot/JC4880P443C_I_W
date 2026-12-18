@@ -2141,8 +2141,9 @@ extern "C" bool music_library_play(uint32_t trackId)
         return false;
     }
 
+    // Closing the player persists the selection. Rewriting the entire
+    // playlist here competes with the decoder's first reads from the SD card.
     s_currentIndex = trackId;
-    (void)save_playlist();
     set_last_message(MusicString("Playing ") + track->title);
     return true;
 }

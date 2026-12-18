@@ -45,6 +45,10 @@
 #include "esp_brookesia.hpp"
 #include "app_examples/phone/squareline/src/phone_app_squareline.hpp"
 #include "apps.h"
+#if CONFIG_JC4880_APP_MUSIC_PLAYER
+#include "music_player/music_library.h"
+#include "music_player/gui_music/music_player_main_ui.h"
+#endif
 #include "elma_boot.hpp"
 #include "driver/gpio.h"
 #include "lora_mesh/LoRaMeshStorage.hpp"
@@ -1387,6 +1391,9 @@ static void print_serial_command_help(void)
     printf("[serial]   app.start <app name>\r\n");
     printf("[serial]   app.close\r\n");
     printf("[serial]   sd.status\r\n");
+#if CONFIG_JC4880_APP_MUSIC_PLAYER
+    printf("[serial]   music.status | music.play <track number> | music.pause | music.resume\r\n");
+#endif
 #if CONFIG_JC4880_APP_SEGA_EMULATOR
     printf("[serial]   sega.bench <game name filter> | sega.stop\r\n");
 #endif
@@ -1497,6 +1504,37 @@ static void handle_serial_command(const std::string &raw_command)
     }
 #endif
 
+#if CONFIG_JC4880_APP_MUSIC_PLAYER
+    if (command == "music.status" || command.rfind("music.play ", 0) == 0 ||
+        command == "music.pause" || command == "music.resume") {
+        bsp_display_lock(0);
+        auto *active = s_phone ? s_phone->getManager().getActiveApp() : nullptr;
+        if (active && std::strcmp(active->getName(), "Music Player") == 0) {
+            const uint32_t count = music_library_get_count();
+            bool ok = true;
+            if (command.rfind("music.play ", 0) == 0) {
+                const std::string number = trim_copy(command.substr(11));
+                char *end = nullptr;
+                const unsigned long track = std::strtoul(number.c_str(), &end, 10);
+                ok = end && !*end && track > 0 && track <= count;
+                if (ok) _music_player_ui_play(track - 1);
+            } else if (command == "music.pause") {
+                ok = _music_player_ui_has_active_session() && audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING;
+                if (ok) _music_player_ui_pause();
+            } else if (command == "music.resume") {
+                ok = _music_player_ui_has_active_session() && audio_player_get_state() == AUDIO_PLAYER_STATE_PAUSE;
+                if (ok) _music_player_ui_resume();
+            }
+            printf("[music] %s track=%u count=%u state=%d\r\n", ok ? "ok" : "unavailable",
+                   count ? (unsigned)music_library_get_current_index() + 1 : 0, (unsigned)count,
+                   (int)audio_player_get_state());
+        } else {
+            printf("[music] open Music Player first\r\n");
+        }
+        bsp_display_unlock();
+        return;
+    }
+#endif
     if (command == "sd.status") {
         sdmmc_host_state_t state = {};
         xSemaphoreTake(s_sdcardMutex, portMAX_DELAY);

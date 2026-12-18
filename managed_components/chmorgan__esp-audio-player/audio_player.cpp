@@ -19,6 +19,7 @@
  */
 
 #include <stdbool.h>
+#include <atomic>
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -607,6 +608,119 @@ static DECODE_STATUS decode_with_simple_decoder(audio_instance_t *i, FILE *fp, s
     }
 }
 
+// Local MP3 files share the SD bus with the rest of the launcher. Decode
+// ahead of I2S so a file refill need not fit inside a single DMA period.
+// Only the audio task owns the decoder. The writer owns each PCM block from
+// dequeue until the codec accepts it, including during a track change.
+class Mp3FileOutput {
+    static constexpr unsigned depth = 5;
+    struct Block {
+        size_t bytes;
+        int16_t samples[2 * 1152];
+    };
+
+public:
+    explicit Mp3FileOutput(audio_player_write_fn write) : write_fn(write) {}
+    Mp3FileOutput(const Mp3FileOutput &) = delete;
+    Mp3FileOutput &operator=(const Mp3FileOutput &) = delete;
+    ~Mp3FileOutput() { finish(false); }
+
+    void start()
+    {
+        ending = discard = failed = done = false;
+        frames = max_gap_ms = last_write_ms = 0;
+        blocks = static_cast<Block *>(heap_caps_malloc(depth * sizeof(Block), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        ready = xQueueCreate(depth, sizeof(Block *));
+        available = xQueueCreate(depth, sizeof(Block *));
+        if (blocks && ready && available) {
+            for (unsigned i = 0; i < depth; ++i) {
+                Block *block = blocks + i;
+                xQueueSend(available, &block, 0);
+            }
+            threaded = xTaskCreate(writer, "mp3_pcm", 5120, this, 6, nullptr) == pdPASS;
+        }
+        if (!threaded) {
+            ESP_LOGW(TAG, "MP3 queue unavailable, using direct output");
+        }
+    }
+
+    bool submit(void *samples, size_t bytes)
+    {
+        if (!bytes || bytes > sizeof(Block::samples) || failed) return false;
+        if (!threaded) return write(samples, bytes);
+        Block *block = nullptr;
+        xQueueReceive(available, &block, portMAX_DELAY);
+        block->bytes = bytes;
+        memcpy(block->samples, samples, bytes);
+        xQueueSend(ready, &block, portMAX_DELAY);
+        return !failed;
+    }
+
+    bool finish(bool drain)
+    {
+        if (threaded) {
+            discard = !drain;
+            ending = true;
+            Block *end = nullptr;
+            xQueueSend(ready, &end, portMAX_DELAY);
+            while (!done) vTaskDelay(1);
+            threaded = false;
+        }
+        if (frames || (blocks && failed)) {
+            ESP_LOGI(TAG, "MP3 PCM frames=%u max_gap_ms=%u failed=%u",
+                     (unsigned)frames, (unsigned)max_gap_ms, (unsigned)failed.load());
+        }
+        frames = 0;
+        if (available) vQueueDelete(available);
+        if (ready) vQueueDelete(ready);
+        heap_caps_free(blocks);
+        blocks = nullptr;
+        available = ready = nullptr;
+        return !failed;
+    }
+
+private:
+    bool write(void *samples, size_t bytes)
+    {
+        const uint32_t now = esp_log_timestamp();
+        const uint32_t gap = now - last_write_ms;
+        if (frames && gap > max_gap_ms) max_gap_ms = gap;
+        size_t written = 0;
+        if (write_fn(samples, bytes, &written, portMAX_DELAY) != ESP_OK || written != bytes) {
+            failed = true;
+            return false;
+        }
+        last_write_ms = esp_log_timestamp();
+        frames += bytes / (2 * sizeof(int16_t));
+        return true;
+    }
+
+    static void writer(void *arg)
+    {
+        auto *output = static_cast<Mp3FileOutput *>(arg);
+        // A short file can reach EOF before pre-roll completes.
+        while (!output->ending && uxQueueMessagesWaiting(output->ready) < 4) {
+            vTaskDelay(1);
+        }
+        for (;;) {
+            Block *block = nullptr;
+            xQueueReceive(output->ready, &block, portMAX_DELAY);
+            if (!block) break;
+            if (!output->discard && !output->failed) output->write(block->samples, block->bytes);
+            xQueueSend(output->available, &block, portMAX_DELAY);
+        }
+        output->done = true;
+        vTaskDelete(nullptr);
+    }
+
+    audio_player_write_fn write_fn;
+    Block *blocks = nullptr;
+    QueueHandle_t ready = nullptr, available = nullptr;
+    std::atomic<bool> ending{false}, discard{false}, failed{false}, done{false};
+    bool threaded = false;
+    uint32_t frames = 0, max_gap_ms = 0, last_write_ms = 0;
+};
+
 static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_event_t *play_event)
 {
     LOGI_1("start to decode");
@@ -625,6 +739,8 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
 
     FILE_TYPE file_type = static_cast<FILE_TYPE>(requested_file_type);
 
+    Mp3FileOutput mp3_output(i->config.write_fn);
+    bool drain_output = false;
     simple_decoder_instance_t simple_decoder = {};
     bool simple_decoder_opened = false;
 
@@ -635,6 +751,13 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
     }
 
     if (file_type == FILE_TYPE_MP3) {
+        if (!mp3_prepare_file(fp)) {
+            ESP_LOGW(TAG, "Cannot locate MP3 data after metadata");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (!i->mp3_decoder) i->mp3_decoder = MP3InitDecoder();
+        if (!i->mp3_decoder) return ESP_ERR_NO_MEM;
+        ESP_LOGI(TAG, "MP3 audio offset=%ld", ftell(fp));
         i->mp3_data.bytes_in_data_buf = 0;
         i->mp3_data.read_ptr = i->mp3_data.data_buf;
         i->mp3_data.eof_reached = false;
@@ -683,6 +806,14 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
                 // receive the pause event to take it off of the queue
                 xQueueReceive(i->event_queue, &audio_event, 0);
 
+                if (file_type == FILE_TYPE_MP3) {
+                    // Finish queued frames in order, then pre-roll afresh on resume.
+                    if (!mp3_output.finish(true)) {
+                        ret = ESP_FAIL;
+                        goto clean_up;
+                    }
+                    i2s_format = {};
+                }
                 set_state(i, AUDIO_PLAYER_STATE_PAUSE);
 
                 // wait until an event is received that will cause playback to resume,
@@ -751,6 +882,7 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
         // break out and exit if we aren't supposed to continue decoding
         if(decode_status == DECODE_STATUS_CONTINUE)
         {
+            if (!i->output.frame_count) continue;
             // if mono, convert to stereo as es8311 requires stereo input
             // even though it is mono output
             if(i->output.fmt.channels ==  1) {
@@ -765,6 +897,10 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
             if ((i2s_format.sample_rate != i->output.fmt.sample_rate) ||
                     (i2s_format.channels != i->output.fmt.channels) ||
                     (i2s_format.bits_per_sample != i->output.fmt.bits_per_sample)) {
+                if (file_type == FILE_TYPE_MP3 && !mp3_output.finish(true)) {
+                    ret = ESP_FAIL;
+                    goto clean_up;
+                }
                 i2s_format = i->output.fmt;
                 LOGI_1("format change: sr=%d, bit=%d, ch=%d",
                         i2s_format.sample_rate,
@@ -775,6 +911,10 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
                             i2s_format.bits_per_sample,
                             channel_setting);
                 ESP_GOTO_ON_ERROR(ret, clean_up, TAG, "i2s_set_clk");
+                if (file_type == FILE_TYPE_MP3) {
+                    ESP_LOGI(TAG, "MP3 output rate=%d channels=%u", i2s_format.sample_rate, (unsigned)i2s_format.channels);
+                    mp3_output.start();
+                }
             }
 
             /**
@@ -791,6 +931,13 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
                 bytes_to_write,
                 i->output.frame_count);
 
+            if (file_type == FILE_TYPE_MP3) {
+                if (!mp3_output.submit(i->output.samples, bytes_to_write)) {
+                    ret = ESP_FAIL;
+                    goto clean_up;
+                }
+                continue;
+            }
             i->config.write_fn(i->output.samples, bytes_to_write, &i2s_bytes_written, portMAX_DELAY);
             if(bytes_to_write != i2s_bytes_written) {
                 ESP_LOGE(TAG, "to write %d != written %d", bytes_to_write, i2s_bytes_written);
@@ -799,12 +946,21 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
         {
             LOGI_2("no data");
         } else { // DECODE_STATUS_DONE || DECODE_STATUS_ERROR
-            LOGI_1("breaking out of playback");
+            drain_output = decode_status == DECODE_STATUS_DONE;
+            if (decode_status == DECODE_STATUS_ERROR) ret = ESP_FAIL;
             break;
         }
     } while (true);
 
 clean_up:
+#if defined(CONFIG_AUDIO_PLAYER_ENABLE_MP3)
+    if (file_type == FILE_TYPE_MP3) {
+        if (!mp3_output.finish(drain_output)) ret = ESP_FAIL;
+        // Helix keeps its bit reservoir and synthesis history across calls.
+        MP3FreeDecoder(i->mp3_decoder);
+        i->mp3_decoder = nullptr;
+    }
+#endif
     if (simple_decoder_opened) {
         simple_decoder_close(&simple_decoder);
     }
@@ -1062,6 +1218,8 @@ static void audio_task(void *pvParam)
                     }
 
                     break;
+                } else if (audio_event.type == AUDIO_PLAYER_REQUEST_STOP) {
+                    set_state(i, AUDIO_PLAYER_STATE_IDLE);
                 } else if(AUDIO_PLAYER_REQUEST_SHUTDOWN_THREAD == audio_event.type) {
                     set_state(i, AUDIO_PLAYER_STATE_SHUTDOWN);
                     i->running = false;
@@ -1087,7 +1245,10 @@ static void audio_task(void *pvParam)
         i->config.mute_fn(AUDIO_PLAYER_UNMUTE);
         esp_err_t ret_val = ESP_OK;
         if (audio_event.source_type == AUDIO_PLAYER_SOURCE_MP3_STREAM) {
-            ret_val = aplay_mp3_stream(i, &audio_event.source.stream);
+            if (!i->mp3_decoder) i->mp3_decoder = MP3InitDecoder();
+            ret_val = i->mp3_decoder ? aplay_mp3_stream(i, &audio_event.source.stream) : ESP_ERR_NO_MEM;
+            if (i->mp3_decoder) MP3FreeDecoder(i->mp3_decoder);
+            i->mp3_decoder = nullptr;
         } else {
             ret_val = aplay_file(i, audio_event.source.fp, &audio_event);
         }
@@ -1277,12 +1438,10 @@ esp_err_t audio_player_delete() {
         retries--;
     }
 
+    // A slow SD read or an in-flight codec write may outlast the timeout.
+    // Never free the task's buffers until it has acknowledged shutdown.
+    if (instance.running) return ESP_ERR_TIMEOUT;
     cleanup_memory(instance);
-
-    // if we ran out of retries, return fail code
-    if(retries == 0) {
-        return ESP_FAIL;
-    }
-
+    instance.event_queue = nullptr;
     return ESP_OK;
 }

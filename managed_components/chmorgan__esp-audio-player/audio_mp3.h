@@ -50,5 +50,7 @@ typedef struct {
     uint32_t stream_last_heartbeat_ms;
 } mp3_instance;
 
+/** Position a seekable local file after ID3v2, or at byte zero if untagged. */
+bool mp3_prepare_file(FILE *fp);
 bool is_mp3(FILE *fp);
 DECODE_STATUS decode_mp3(HMP3Decoder mp3_decoder, FILE *fp, decode_data *pData, mp3_instance *pInstance);

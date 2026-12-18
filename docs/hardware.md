@@ -51,6 +51,30 @@ From the project root, run `python tools/joypad_layout/server.py` with Pillow in
 
 ![Joypad layout configurator](../User_Manual/webconfigurator.jpg)
 
+## Music Player
+
+Version 1.5.4 skips embedded ID3v2 pictures and other metadata before decoding MP3 audio. The player buffers decoded stereo samples ahead of the speaker and applies each track's sample rate to the codec. The current track is saved when Music Player closes. A power loss before closing can restore the previous selection. Free-format MP3 files without a declared bitrate are unsupported.
+
+To check playback, open **Music Player** with a populated playlist. Start a track with cover art, switch between 44.1 and 48 kHz files, pause, resume, and let a song finish. Listen for gaps at startup and verify that the next song plays at the correct speed. The USB console can run the same controls while the app is open. Track numbers start at 1.
+
+```text
+music.status
+music.play 1
+music.pause
+music.resume
+music.play 2
+```
+
+The console reports the local MP3 audio offset and output rate. At the end of each playback segment, `max_gap_ms` measures the longest interval between a completed audio write and the next write. A failed write sets `failed=1`. These measurements do not capture the speaker's sound.
+
+The native checks exercise the bundled Helix decoder with tagged files, split frames, truncated input and decoding errors.
+
+```powershell
+cmake -S tests/music_mp3 -B build/music_mp3
+cmake --build build/music_mp3 --config Release
+ctest --test-dir build/music_mp3 -C Release --output-on-failure
+```
+
 ## SEGA playback
 
 Enable **Show FPS Overlay** in the game list. **EMU** measures the speed of the emulated console. It should stay near 60 for NTSC or 50 for PAL. **DRW** measures video frames. The player can skip a redraw while it keeps the CPU and sound chips running.

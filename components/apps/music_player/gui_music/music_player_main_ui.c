@@ -9,6 +9,8 @@
 #include "music_player_main_ui.h"
 #if APP_MUSIC_PLAYER_ENABLE
 
+#include <stdatomic.h>
+
 #include "music_player_list_ui.h"
 #include "assets/spectrum_1.h"
 #include "assets/spectrum_2.h"
@@ -75,8 +77,8 @@ static void stop_start_anim_timer_cb(lv_timer_t * t);
 static void spectrum_end_cb(lv_anim_t * a);
 static void album_fade_anim_cb(void * var, int32_t v);
 static void music_player_event_cb(audio_player_cb_ctx_t *ctx);
-static void music_player_async_next_cb(void * context);
-static void music_player_async_error_cb(void * context);
+static void playback_event_timer_cb(lv_timer_t *timer);
+static void show_playback_error(bool unknown_format);
 static void playback_error_msgbox_event_cb(lv_event_t * e);
 static void start_spectrum_animation(uint32_t start_index);
 static void stop_playback_ui(bool paused_state);
@@ -114,6 +116,7 @@ static uint32_t spectrum_lane_ofs_start = 0;
 static uint32_t bar_rot = 0;
 static uint32_t time_act;
 static lv_timer_t  * sec_counter_timer;
+static lv_timer_t * playback_event_timer;
 static lv_timer_t * stop_start_anim_timer;
 static const lv_font_t * font_small;
 static const lv_font_t * font_large;
@@ -129,8 +132,9 @@ static const uint16_t rnd_array[30] = {994, 285, 553, 11, 792, 707, 966, 641, 85
 static bool pause = false;
 static bool pause_exit = false;
 static bool closing = false;
-static bool suppress_idle_advance = false;
-static audio_player_callback_event_t last_failure_event = AUDIO_PLAYER_CALLBACK_EVENT_UNKNOWN;
+// Only this signal is shared with the audio task. LVGL owns the UI state.
+enum { PLAYBACK_OFF, PLAYBACK_STARTING, PLAYBACK_ACTIVE, PLAYBACK_ENDED, PLAYBACK_FAILED, PLAYBACK_UNSUPPORTED };
+static atomic_int playback_signal = PLAYBACK_OFF;
 static lv_obj_t * playback_error_msgbox = NULL;
 static const lv_color_t toggle_inactive_color = LV_COLOR_MAKE(0x8a, 0x86, 0xb8);
 static const lv_color_t toggle_active_color = LV_COLOR_MAKE(0x5e, 0x72, 0xeb);
@@ -220,8 +224,7 @@ lv_obj_t * _music_player_main_ui_create(lv_obj_t * parent)
     start_anim = false;
     spectrum_len = 0;
     closing = false;
-    suppress_idle_advance = false;
-    last_failure_event = AUDIO_PLAYER_CALLBACK_EVENT_UNKNOWN;
+    atomic_store(&playback_signal, PLAYBACK_OFF);
     playback_error_msgbox = NULL;
     shuffle_obj = NULL;
     cycle_obj = NULL;
@@ -336,6 +339,7 @@ lv_obj_t * _music_player_main_ui_create(lv_obj_t * parent)
     sec_counter_timer = lv_timer_create(timer_cb, 1000, NULL);
     lv_timer_pause(sec_counter_timer);
 
+    playback_event_timer = lv_timer_create(playback_event_timer_cb, 40, NULL);
     bsp_extra_player_register_callback(music_player_event_cb, NULL);
 
     /*Animate in the content after the intro time*/
@@ -408,8 +412,13 @@ lv_obj_t * _music_player_main_ui_create(lv_obj_t * parent)
 void _music_player_main_ui_close(void)
 {
     closing = true;
-    (void)music_library_persist_state();
+    atomic_store(&playback_signal, PLAYBACK_OFF);
     bsp_extra_player_register_callback(NULL, NULL);
+    if (playback_event_timer != NULL) {
+        lv_timer_del(playback_event_timer);
+        playback_event_timer = NULL;
+    }
+    (void)music_library_persist_state();
     if (stop_start_anim_timer != NULL) {
         lv_timer_del(stop_start_anim_timer);
         stop_start_anim_timer = NULL;
@@ -485,17 +494,20 @@ void _music_player_ui_resume(void)
 
     lv_obj_add_state(play_obj, LV_STATE_CHECKED);
 
+    // A manual selection replaces any pending completion. Wait for the
+    // decoder to acknowledge this play/resume before accepting another IDLE.
+    atomic_store(&playback_signal, PLAYBACK_STARTING);
     if (!pause_exit && pause && music_library_is_playing(track_id)) {
         LV_LOG_USER("Resume music");
-        audio_player_resume();
+        if (audio_player_resume() != ESP_OK) {
+            stop_playback_ui(true);
+            return;
+        }
     } else {
         pause_exit = false;
         LV_LOG_USER("Music is not playing. Start playing.");
         if (!music_library_play(track_id)) {
-            lv_obj_clear_state(play_obj, LV_STATE_CHECKED);
-            lv_timer_pause(sec_counter_timer);
-            playing = false;
-            pause = true;
+            stop_playback_ui(true);
             return;
         }
     }
@@ -515,6 +527,7 @@ void _music_player_ui_pause(void)
 
 void _music_player_ui_exit_pause(void)
 {
+    atomic_store(&playback_signal, PLAYBACK_OFF);
     pause_exit = true;
 }
 
@@ -1309,10 +1322,12 @@ static void browse_click_event_cb(lv_event_t * e)
 
 static void timer_cb(lv_timer_t * t)
 {
-    LV_UNUSED(t);
     time_act++;
     lv_label_set_text_fmt(time_obj, "%"LV_PRIu32":%02"LV_PRIu32, time_act / 60, time_act % 60);
     lv_slider_set_value(slider_obj, time_act, LV_ANIM_ON);
+    if (playback_event_timer == NULL) {
+        playback_event_timer_cb(t);
+    }
 }
 
 static void spectrum_end_cb(lv_anim_t * a)
@@ -1345,31 +1360,42 @@ static void music_player_event_cb(audio_player_cb_ctx_t *ctx)
         return;
     }
 
-    if ((ctx->audio_event == AUDIO_PLAYER_CALLBACK_EVENT_ERROR) ||
-        (ctx->audio_event == AUDIO_PLAYER_CALLBACK_EVENT_UNKNOWN_FILE_TYPE)) {
-        last_failure_event = ctx->audio_event;
-        suppress_idle_advance = true;
-        lv_async_call(music_player_async_error_cb, NULL);
-        return;
+    int expected = PLAYBACK_ACTIVE;
+    int signal;
+    switch (ctx->audio_event) {
+        case AUDIO_PLAYER_CALLBACK_EVENT_PLAYING:
+        case AUDIO_PLAYER_CALLBACK_EVENT_COMPLETED_PLAYING_NEXT:
+            expected = PLAYBACK_STARTING;
+            signal = PLAYBACK_ACTIVE;
+            break;
+        case AUDIO_PLAYER_CALLBACK_EVENT_IDLE:
+            signal = PLAYBACK_ENDED;
+            break;
+        case AUDIO_PLAYER_CALLBACK_EVENT_ERROR:
+            signal = PLAYBACK_FAILED;
+            break;
+        case AUDIO_PLAYER_CALLBACK_EVENT_UNKNOWN_FILE_TYPE:
+            signal = PLAYBACK_UNSUPPORTED;
+            break;
+        default:
+            return;
     }
-
-    if ((ctx->audio_event != AUDIO_PLAYER_CALLBACK_EVENT_IDLE) || closing || pause || !playing) {
-        return;
-    }
-
-    if (suppress_idle_advance) {
-        suppress_idle_advance = false;
-        return;
-    }
-
-    lv_async_call(music_player_async_next_cb, NULL);
+    // Keep the first terminal event. In particular ERROR also produces IDLE.
+    atomic_compare_exchange_strong(&playback_signal, &expected, signal);
 }
 
-static void music_player_async_next_cb(void * context)
+static void playback_event_timer_cb(lv_timer_t *timer)
 {
-    LV_UNUSED(context);
-
+    LV_UNUSED(timer);
     if (closing || pause || !playing) {
+        return;
+    }
+    const int signal = atomic_load(&playback_signal);
+    if (signal == PLAYBACK_FAILED || signal == PLAYBACK_UNSUPPORTED) {
+        show_playback_error(signal == PLAYBACK_UNSUPPORTED);
+        return;
+    }
+    if (signal != PLAYBACK_ENDED) {
         return;
     }
 
@@ -1382,14 +1408,8 @@ static void music_player_async_next_cb(void * context)
     _music_player_ui_play(next_track);
 }
 
-static void music_player_async_error_cb(void * context)
+static void show_playback_error(bool unknown_format)
 {
-    LV_UNUSED(context);
-
-    if (closing) {
-        return;
-    }
-
     stop_playback_ui(true);
 
     if (playback_error_msgbox != NULL) {
@@ -1399,7 +1419,7 @@ static void music_player_async_error_cb(void * context)
 
     const char *title = _music_player_ui_get_title(track_id);
     const char *path = music_library_get_path(track_id);
-    const char *reason = (last_failure_event == AUDIO_PLAYER_CALLBACK_EVENT_UNKNOWN_FILE_TYPE)
+    const char *reason = unknown_format
                              ? "Unsupported or unrecognized audio format/container."
                              : "Decoder failed while opening or reading this file. The file may be corrupt or use an unsupported codec variant.";
 
@@ -1462,6 +1482,7 @@ static void start_spectrum_animation(uint32_t start_index)
 
 static void stop_playback_ui(bool paused_state)
 {
+    atomic_store(&playback_signal, PLAYBACK_OFF);
     playing = false;
     pause = paused_state;
     spectrum_i_pause = spectrum_i;

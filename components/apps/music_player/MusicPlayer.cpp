@@ -175,17 +175,19 @@ void MusicPlayer::stop_audio_fully(void)
         return;
     }
 
-    /* 2. Stop the shared audio player task. */
-    audio_player_stop();
-
-    /* 3. Stop the I2S hardware path. */
-    bsp_extra_codec_dev_stop();
-
-    /* 4. Mute the codec to avoid residual output. */
-    bsp_extra_codec_mute_set(true);
-
-    /* 5. Give DMA and I2S time to settle fully. */
-    vTaskDelay(pdMS_TO_TICKS(50));
-
+    // The audio task owns the final write and restores the shared codec
+    // when it enters IDLE. Closing I2S here could interrupt that write.
+    if (audio_player_stop() != ESP_OK) {
+        ESP_LOGW(TAG, "Could not queue music stop");
+        return;
+    }
+    const TickType_t start = xTaskGetTickCount();
+    while (audio_player_get_state() != AUDIO_PLAYER_STATE_IDLE) {
+        if (xTaskGetTickCount() - start >= pdMS_TO_TICKS(500)) {
+            ESP_LOGW(TAG, "Music stop still pending");
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
     ESP_LOGI(TAG, "Music audio fully stopped");
 }

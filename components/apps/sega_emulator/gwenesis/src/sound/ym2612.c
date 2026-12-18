@@ -139,6 +139,7 @@
 #include "ym2612.h"
 #include "esp_attr.h"
 #include "gwenesis_bus.h"
+#include "gwenesis_audio_timing.h"
 #include "gwenesis_savestate.h"
 
 typedef uint32_t UINT32;
@@ -655,7 +656,7 @@ typedef struct
 } YM2612;
 
 /* emulated chip */
-static EXT_RAM_BSS_ATTR YM2612 ym2612;
+static YM2612 ym2612;
 
 /* current chip state */
 static INT32  m2,c1,c2;   /* Phase Modulation input for operators 2,3,4 */
@@ -2014,6 +2015,9 @@ void YM2612ResetChip(void)
 
 /* YM2612 execution */
 /* Generate samples for ym2612 */
+#ifdef ESP_PLATFORM
+IRAM_ATTR
+#endif
 static inline void YM2612Update(int16_t *buffer, int length)
 {
   int i;
@@ -2149,20 +2153,14 @@ static inline void YM2612Update(int16_t *buffer, int length)
   INTERNAL_TIMER_B(length);
 }
 
-void ym2612_run( int target) {
-
-  if ( ym2612_clock >= target) {
-    return;
+void ym2612_run(int target) {
+  if (ym2612_clock >= target) return;
+  const int end = gwenesis_audio_sample_index(target);
+  if (end > ym2612_index) {
+    YM2612Update(gwenesis_ym2612_buffer + ym2612_index, end - ym2612_index);
+    ym2612_index = end;
   }
-  int ym2612_prev_index = ym2612_index;
-  ym2612_index += (target-ym2612_clock) / ym2612.divisor;
-  if (ym2612_index > ym2612_prev_index) {
-    YM2612Update(gwenesis_ym2612_buffer + ym2612_prev_index, ym2612_index-ym2612_prev_index);
-    ym2612_clock = ym2612_index*ym2612.divisor;
-
-  } else {
-    ym2612_index = ym2612_prev_index;
-  }
+  ym2612_clock = target;
 }
 
 /* ym2612 write */

@@ -31,6 +31,7 @@
 #include <math.h>
 #include <limits.h>
 #include "gwenesis_bus.h"
+#include "gwenesis_audio_timing.h"
 #include "gwenesis_sn76489.h"
 #include "gwenesis_savestate.h"
 
@@ -206,17 +207,13 @@ static inline void gwenesis_SN76489_Update(INT16 *buffer, int length)
 /* SN76589 execution */
 extern int scan_line;
 void gwenesis_SN76489_run(int target) {
- 
-if ( sn76489_clock >= target) return;
-
-  int sn76489_prev_index = sn76489_index;
-  sn76489_index += (target-sn76489_clock) / gwenesis_SN76489.divisor;
-  if (sn76489_index > sn76489_prev_index) {
-    gwenesis_SN76489_Update(gwenesis_sn76489_buffer + sn76489_prev_index, sn76489_index-sn76489_prev_index);
-    sn76489_clock = sn76489_index*gwenesis_SN76489.divisor;
-  } else {
-    sn76489_index = sn76489_prev_index;
+  if (sn76489_clock >= target) return;
+  const int end = gwenesis_audio_sample_index(target);
+  if (end > sn76489_index) {
+    gwenesis_SN76489_Update(gwenesis_sn76489_buffer + sn76489_index, end - sn76489_index);
+    sn76489_index = end;
   }
+  sn76489_clock = target;
 }
 void gwenesis_SN76489_Write(int data, int target)
 {

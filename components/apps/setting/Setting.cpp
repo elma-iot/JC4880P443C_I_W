@@ -2848,8 +2848,10 @@ bool AppSettings::init(void)
     applyNeopixelConfig();
 #endif
 
+    // The automatic HTTPS update check needs CPU time even during a game.
+    // Keep its TLS work off core 1 so the idle task can feed the watchdog.
     if (create_background_task_prefer_psram(euiRefresTask, "Home Refresh", HOME_REFRESH_TASK_STACK_SIZE,
-                                            this, HOME_REFRESH_TASK_PRIORITY, nullptr, 1) != pdPASS) {
+                                            this, HOME_REFRESH_TASK_PRIORITY, nullptr, 0) != pdPASS) {
         ESP_LOGW(TAG, "Failed to start Settings refresh task");
     }
 

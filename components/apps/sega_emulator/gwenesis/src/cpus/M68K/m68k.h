@@ -163,7 +163,9 @@
 
 #define FETCH8ROM(A) ((ROM_DATA[((A) ^ 1)]))
 #define FETCH16ROM(A) ((*(unsigned short *)&ROM_DATA[(A)]))
-#define FETCH32ROM(A) ( (*(unsigned int *)&ROM_DATA[(A)] << 16) | (*(unsigned int *)&ROM_DATA[(A)] >> 16) )
+/* Long words on the 68000 need only two-byte alignment. Read them as
+ * two bus words to avoid unaligned 32-bit accesses on the P4. */
+#define FETCH32ROM(A) (((unsigned int)FETCH16ROM(A) << 16) | FETCH16ROM((A) + 2U))
 
 #if GNW_TARGET_MARIO !=0 || GNW_TARGET_ZELDA!=0
 
@@ -179,11 +181,16 @@
 
 #define FETCH8RAM(A) ((M68K_RAM[(A ^ 1) & 0xFFFF]))
 #define FETCH16RAM(A) ((*(unsigned short *)&M68K_RAM[(A)&0XFFFF]))
-#define FETCH32RAM(A) ( (*(unsigned int *)&M68K_RAM[(A&0XFFFF)] << 16) | (*(unsigned int *)&M68K_RAM[(A&0XFFFF)] >> 16) )
+#define FETCH32RAM(A) (((unsigned int)FETCH16RAM(A) << 16) | FETCH16RAM((A) + 2U))
 
 #define WRITE8RAM(A, V) (M68K_RAM[(A ^ 1) & 0xFFFF] = (V))
 #define WRITE16RAM(A, V) ((*(unsigned short *)&M68K_RAM[(A)&0XFFFF] = (V)))
-#define WRITE32RAM(A, V) ((*(unsigned int *)&M68K_RAM[(A)&0XFFFF] =( ((V) << 16) | ((V) >> 16) ) ))
+static inline void gwenesis_write_ram_long(unsigned int address, unsigned int value)
+{
+    WRITE16RAM(address, value >> 16);
+    WRITE16RAM(address + 2U, value);
+}
+#define WRITE32RAM(A, V) gwenesis_write_ram_long((A), (V))
 
 #endif
 

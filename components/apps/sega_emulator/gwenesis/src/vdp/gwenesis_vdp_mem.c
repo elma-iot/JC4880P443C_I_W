@@ -70,11 +70,11 @@ void vdpm_log(const char *subs, const char *fmt, ...) {
 #endif
 
 EXT_RAM_BSS_ATTR unsigned short CRAM[CRAM_MAX_SIZE];           // CRAM - Palettes
-EXT_RAM_BSS_ATTR unsigned char SAT_CACHE[SAT_CACHE_MAX_SIZE];  // Sprite cache
+unsigned char SAT_CACHE[SAT_CACHE_MAX_SIZE] __attribute__((aligned(4))); // Sprite cache
 unsigned char gwenesis_vdp_regs[REG_SIZE];    // Registers
 unsigned short fifo[FIFO_SIZE];               // Fifo
-EXT_RAM_BSS_ATTR unsigned short CRAM565[CRAM_MAX_SIZE * 4];    // CRAM - Palettes
-EXT_RAM_BSS_ATTR unsigned short VSRAM[VSRAM_MAX_SIZE];         // VSRAM - Scrolling
+unsigned short CRAM565[CRAM_MAX_SIZE * 4];    // CRAM - Palettes
+unsigned short VSRAM[VSRAM_MAX_SIZE];         // VSRAM - Scrolling
 
 // Define VDP control code and set initial code
 static unsigned char code_reg = 0;

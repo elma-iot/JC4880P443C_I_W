@@ -14,6 +14,7 @@
 #include "psram_alloc.h"
 
 #include "esp_heap_caps.h"
+#include "esp_cache.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_attr.h"
@@ -21,6 +22,7 @@
 #include "nvs.h"
 #include "esp_lcd_touch.h"
 #include "freertos/idf_additions.h"
+#include "freertos/queue.h"
 #include "joypad_runtime.h"
 #include "lvgl_input_helper.h"
 
@@ -246,13 +248,6 @@ bool is_screen_timeoff_in_game_enabled()
         nvs_close(nvsHandle);
     }
     return enabled;
-}
-
-void notify_display_idle_activity(bool keepDisplayAwake, bool touchDetected, uint32_t joypadActions, uint32_t joypadInputMask)
-{
-    if (keepDisplayAwake || touchDetected || (joypadActions != 0) || (joypadInputMask != 0)) {
-        bsp_extra_display_idle_notify_activity();
-    }
 }
 
 lv_coord_t rotation_label_angle(uint16_t degrees)
@@ -578,20 +573,172 @@ void *alloc_prefer_internal(size_t size)
     return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
-void delay_for_frame(TickType_t &lastWakeTime, TickType_t frameInterval)
-{
-    const TickType_t now = xTaskGetTickCount();
-    const TickType_t scheduledWake = lastWakeTime + frameInterval;
-    if (scheduledWake > now) {
-        vTaskDelayUntil(&lastWakeTime, frameInterval);
-        return;
+// A single producer advances the emulated machine. A separate task writes
+// completed stereo blocks to I2S so a long video frame cannot starve the DAC.
+// The bounded pool provides backpressure at the codec's actual clock rate.
+class PlaybackClock {
+    struct Block {
+        size_t frames;
+        int16_t pcm[2 * (CODEC_DEFAULT_SAMPLE_RATE / 50)];
+    };
+    static constexpr size_t kBlocks = 4;
+    static constexpr size_t kPreroll = 3;
+
+public:
+    explicit PlaybackClock(int hz) : frameUs(1000000 / hz)
+    {
+        blocks = static_cast<Block *>(heap_caps_calloc(kBlocks, sizeof(Block), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        ready = xQueueCreate(kBlocks, sizeof(Block *));
+        available = xQueueCreate(kBlocks, sizeof(Block *));
+        if (blocks && ready && available) {
+            for (size_t i = 0; i < kBlocks; ++i) {
+                Block *block = &blocks[i];
+                xQueueSend(available, &block, 0);
+            }
+            TaskHandle_t task = nullptr;
+            threaded = xTaskCreatePinnedToCore(writeTask, "sega_pcm", 4096, this, 6, &task, 0) == pdPASS;
+        }
+        if (!threaded) {
+            ESP_LOGW(kTag, "Audio queue unavailable, using synchronous I2S");
+        }
     }
 
-    lastWakeTime = now;
-    vTaskDelay(1);
-}
+    PlaybackClock(const PlaybackClock &) = delete;
+    PlaybackClock &operator=(const PlaybackClock &) = delete;
 
-size_t resample_stereo_frames(const int16_t *source,
+    ~PlaybackClock()
+    {
+        stop();
+        if (ready) vQueueDelete(ready);
+        if (available) vQueueDelete(available);
+        heap_caps_free(blocks);
+    }
+
+    void stop()
+    {
+        if (threaded) {
+            stopping.store(true);
+            Block *end = nullptr;
+            xQueueSend(ready, &end, portMAX_DELAY);
+            while (!finished.load()) vTaskDelay(1);
+            threaded = false;
+        }
+    }
+
+    bool shouldDraw(bool pending)
+    {
+        // LVGL refreshes every 30 ms. Prefer a steady 30/25 Hz, cutting
+        // video work when the producer has less than one full block ahead.
+        if (skip > 0) {
+            --skip;
+            return false;
+        }
+        if (pending) {
+            ++busy;
+            return false;
+        }
+        const unsigned queued = threaded && active ? uxQueueMessagesWaiting(ready) : kPreroll;
+        skip = queued == 0 ? 3 : (queued == 1 ? 2 : 1);
+        return true;
+    }
+
+    void submit(int16_t *pcm, size_t frames, int64_t startUs)
+    {
+        if (!frames || frames > CODEC_DEFAULT_SAMPLE_RATE / 50) {
+            failures.fetch_add(1);
+            paceError(startUs);
+        } else if (threaded) {
+            Block *block = nullptr;
+            xQueueReceive(available, &block, portMAX_DELAY);
+            block->frames = frames;
+            memcpy(block->pcm, pcm, frames * 2 * sizeof(int16_t));
+            xQueueSend(ready, &block, portMAX_DELAY);
+            active = true;
+        } else {
+            write(pcm, frames);
+        }
+        // Always give the core 1 idle task a turn. Time spent preempted
+        // inside the codec driver is not evidence that idle actually ran.
+        const int64_t now = esp_timer_get_time();
+        if (now - lastYield > 100000) {
+            vTaskDelay(1);
+            lastYield = now;
+        }
+    }
+
+    void report(int64_t elapsed)
+    {
+        ESP_LOGI(kTag, "PCM rate=%u gap_max_us=%u errors=%u queue=%u",
+                 static_cast<unsigned>(samples.exchange(0) * 1000000ULL / elapsed),
+                 maxGapUs.exchange(0), failures.exchange(0),
+                 threaded ? static_cast<unsigned>(uxQueueMessagesWaiting(ready)) : 0U);
+        busy = 0;
+    }
+
+    unsigned busy = 0;
+
+private:
+    void paceError(int64_t start)
+    {
+        const auto remaining = std::max<int64_t>(0, frameUs - (esp_timer_get_time() - start));
+        vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(remaining / 1000)));
+    }
+
+    void write(int16_t *pcm, size_t frames)
+    {
+        const int64_t before = esp_timer_get_time();
+        if (previousEnd) {
+            const auto gap = static_cast<unsigned>(before - previousEnd);
+            auto old = maxGapUs.load();
+            while (old < gap && !maxGapUs.compare_exchange_weak(old, gap)) {}
+        }
+        const size_t bytes = frames * 2 * sizeof(int16_t);
+        size_t written = 0;
+        if (bsp_extra_i2s_write(pcm, bytes, &written, 0) == ESP_OK && written == bytes) {
+            samples.fetch_add(frames);
+        } else {
+            failures.fetch_add(1);
+            paceError(before);
+        }
+        previousEnd = esp_timer_get_time();
+    }
+
+    static void writeTask(void *arg)
+    {
+        auto *player = static_cast<PlaybackClock *>(arg);
+        while (!player->stopping.load() && uxQueueMessagesWaiting(player->ready) < kPreroll) {
+            vTaskDelay(pdMS_TO_TICKS(4));
+        }
+        for (;;) {
+            Block *block = nullptr;
+            xQueueReceive(player->ready, &block, portMAX_DELAY);
+            if (!block) break;
+            if (!player->stopping.load()) {
+                player->write(block->pcm, block->frames);
+            }
+            xQueueSend(player->available, &block, portMAX_DELAY);
+        }
+        player->finished.store(true);
+        vTaskDelete(nullptr);
+    }
+
+    const int64_t frameUs;
+    Block *blocks = nullptr;
+    QueueHandle_t ready = nullptr;
+    QueueHandle_t available = nullptr;
+    bool threaded = false;
+    bool active = false;
+    std::atomic<bool> stopping{false};
+    std::atomic<bool> finished{false};
+    int skip = 0;
+    int64_t lastYield = 0;
+    int64_t previousEnd = 0;
+    std::atomic<unsigned> maxGapUs{0};
+    std::atomic<unsigned> samples{0};
+    std::atomic<unsigned> failures{0};
+};
+
+size_t resample_genesis_frames(const int16_t *source,
                              size_t sourceFrames,
                              int sourceRate,
                              int targetRate,
@@ -611,25 +758,22 @@ size_t resample_stereo_frames(const int16_t *source,
         targetFrames = destinationCapacityFrames;
     }
 
+    size_t index = 0;
+    uint32_t phase = 0;
+    const uint32_t rate = static_cast<uint32_t>(targetRate);
     for (size_t frame = 0; frame < targetFrames; ++frame) {
-        const uint64_t sourcePosition = static_cast<uint64_t>(frame) * static_cast<uint64_t>(sourceRate);
-        const size_t sourceIndex = std::min(static_cast<size_t>(sourcePosition / static_cast<uint64_t>(targetRate)),
-                                            sourceFrames - 1);
-        const size_t nextIndex = std::min(sourceIndex + 1, sourceFrames - 1);
-        const uint32_t fraction = static_cast<uint32_t>(sourcePosition % static_cast<uint64_t>(targetRate));
-        const uint32_t inverseFraction = static_cast<uint32_t>(targetRate) - fraction;
-
-        const int left0 = source[sourceIndex * 2];
-        const int right0 = source[sourceIndex * 2 + 1];
-        const int left1 = source[nextIndex * 2];
-        const int right1 = source[nextIndex * 2 + 1];
-
-        destination[frame * 2] = static_cast<int16_t>(((left0 * static_cast<int>(inverseFraction)) +
-                                                       (left1 * static_cast<int>(fraction))) /
-                                                      targetRate);
-        destination[frame * 2 + 1] = static_cast<int16_t>(((right0 * static_cast<int>(inverseFraction)) +
-                                                           (right1 * static_cast<int>(fraction))) /
-                                                          targetRate);
+        // The Genesis mixer duplicates a mono signal into left and right.
+        const int32_t a = source[index * 2];
+        const int32_t b = source[std::min(index + 1, sourceFrames - 1) * 2];
+        const int16_t sample = static_cast<int16_t>(
+            (a * static_cast<int32_t>(rate - phase) + b * static_cast<int32_t>(phase)) / targetRate);
+        destination[frame * 2] = sample;
+        destination[frame * 2 + 1] = sample;
+        phase += static_cast<uint32_t>(sourceRate);
+        while (phase >= rate) {
+            phase -= rate;
+            ++index;
+        }
     }
 
     return targetFrames;
@@ -775,6 +919,13 @@ bool SegaEmulator::ensureRuntimeResources()
         if (ppa_register_client(&ppaClientConfig, &_ppaHandle) != ESP_OK) {
             ESP_LOGW(kTag, "Failed to register PPA SRM client, using software rendering fallback");
             _ppaHandle = nullptr;
+        } else {
+            ppa_event_callbacks_t callbacks = {};
+            callbacks.on_trans_done = [](ppa_client_handle_t, ppa_event_data_t *, void *context) {
+                static_cast<SegaEmulator *>(context)->_scaling.store(false);
+                return false;
+            };
+            _asyncScale = ppa_client_register_event_callbacks(_ppaHandle, &callbacks) == ESP_OK;
         }
     }
 
@@ -1570,6 +1721,10 @@ void SegaEmulator::resetPlayerUiPointers()
 {
     releaseSaveSlotEntries(_saveSlotEntries);
     _saveSlotButtonContexts.clear();
+    if (_playerTimer) {
+        lv_timer_del(_playerTimer);
+        _playerTimer = nullptr;
+    }
     _playerScreen = nullptr;
     _playerStatus = nullptr;
     _playerTitle = nullptr;
@@ -1956,7 +2111,34 @@ void SegaEmulator::finishIndexingOnUiThread()
     setBrowserStatus(status.c_str());
 }
 
-void SegaEmulator::startRom(const SegaString &path, const SegaString &name)
+bool SegaEmulator::startBenchmark(const char *filter)
+{
+    // Called from the USB console with the display locked. Select only an
+    // already indexed game from the active browser, never an arbitrary path.
+    if (!_browserScreen || lv_scr_act() != _browserScreen || _running.load() || _indexing.load() ||
+        _indexPromptMessageBox || !filter || !*filter) {
+        return false;
+    }
+    const auto pattern = to_lower(SegaString(filter));
+    for (const auto &entry : _romEntries) {
+        if (to_lower(entry.name).find(pattern) != SegaString::npos) {
+            startRom(entry.path, entry.name, true);
+            return _running.load();
+        }
+    }
+    return false;
+}
+
+bool SegaEmulator::stopBenchmark()
+{
+    if (!_running.load() || !_benchmark) {
+        return false;
+    }
+    _stopRequested.store(true);
+    return true;
+}
+
+void SegaEmulator::startRom(const SegaString &path, const SegaString &name, bool benchmark)
 {
     if (_running.load()) {
         return;
@@ -1989,7 +2171,10 @@ void SegaEmulator::startRom(const SegaString &path, const SegaString &name)
     _currentCore = getCoreForPath(path);
     _activeRomPath = path;
     _activeRomName = name;
-    markRomAsPlayed(path);
+    _benchmark = benchmark;
+    if (!_benchmark) {
+        markRomAsPlayed(path);
+    }
     _stopRequested.store(false);
     _inputMask.store(0);
     _saveRequested.store(false);
@@ -2008,9 +2193,19 @@ void SegaEmulator::startRom(const SegaString &path, const SegaString &name)
     bsp_extra_display_idle_set_screen_off_suppressed(!is_screen_timeoff_in_game_enabled());
 
     resetPerformanceStats();
-
-    if (create_emulator_task_prefer_internal(emulatorTaskEntry, "sega_emu", 8192, this, 4, &_emulatorTask, 1) != pdPASS) {
-        _emulatorTask = nullptr;
+    _finishUiQueued.store(false);
+    if (!_playerTimer) {
+        _playerTimer = lv_timer_create(onPlayerTimer, 5, this);
+    } else {
+        lv_timer_resume(_playerTimer);
+    }
+    _running.store(true);
+    TaskHandle_t task = nullptr;
+    if (!_playerTimer || create_emulator_task_prefer_internal(emulatorTaskEntry, "sega_emu", 8192, this, 4, &task, 1) != pdPASS) {
+        _running.store(false);
+        if (_playerTimer) {
+            lv_timer_pause(_playerTimer);
+        }
         bsp_extra_display_idle_set_screen_off_suppressed(false);
         setBrowserStatus("Failed to start the emulator task.");
         setPlayerFullscreen(false);
@@ -2021,39 +2216,38 @@ void SegaEmulator::startRom(const SegaString &path, const SegaString &name)
 
 void SegaEmulator::stopEmulation()
 {
-    if (_emulatorTask == nullptr) {
-        bsp_extra_display_idle_set_screen_off_suppressed(false);
-        _running.store(false);
-        _stopRequested.store(false);
-        _inputMask.store(0);
-        release_loaded_cartridge_memory();
-        return;
-    }
-
     _stopRequested.store(true);
-    for (int i = 0; (i < 100) && (_emulatorTask != nullptr); ++i) {
-        vTaskDelay(pdMS_TO_TICKS(20));
+    while (_running.load()) {
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
+    // Pause, close and back already own the navigation. A pending timer
+    // must not switch the launcher back to the game browser after exit.
+    _finishUiQueued.store(false);
     _inputMask.store(0);
-    if (_emulatorTask == nullptr) {
-        release_loaded_cartridge_memory();
-    }
 }
 
 void SegaEmulator::emulatorTaskEntry(void *context)
 {
-    static_cast<SegaEmulator *>(context)->emulatorTask();
+    auto *app = static_cast<SegaEmulator *>(context);
+    app->emulatorTask();
+    // The mixing buffers have destructors. Unwind them before deleting the
+    // task, which was created with xTaskCreatePinnedToCoreWithCaps.
+    app->_running.store(false);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void SegaEmulator::emulatorTask()
 {
     const bool keepDisplayAwake = !is_screen_timeoff_in_game_enabled();
-    _running.store(true);
+    _keepDisplayAwake.store(keepDisplayAwake);
     bsp_extra_display_idle_set_screen_off_suppressed(keepDisplayAwake);
     bool smsSystemInitialized = false;
     constexpr int64_t kPerfLogWindowUs = 2000000;
 
     auto finish = [this, &smsSystemInitialized](const char *browserStatus) {
+        while (_scaling.load()) {
+            vTaskDelay(1);
+        }
         teardownAudio();
         if (smsSystemInitialized) {
             system_poweroff();
@@ -2064,16 +2258,8 @@ void SegaEmulator::emulatorTask()
         sega_gwenesis_shutdown();
 
         bsp_extra_display_idle_set_screen_off_suppressed(false);
-        _running.store(false);
-        _stopRequested.store(false);
-        _emulatorTask = nullptr;
         _pendingBrowserStatus = browserStatus;
-        if (!_finishUiQueued.exchange(true)) {
-            if (!queue_lvgl_async_locked(finishEmulationAsync, this)) {
-                _finishUiQueued.store(false);
-            }
-        }
-        vTaskDelete(nullptr);
+        _finishUiQueued.store(true);
     };
 
     memset(_emulatorBuffer, 0, std::max(kSmsFrameBufferSize, kGenesisFrameBufferSize));
@@ -2085,7 +2271,9 @@ void SegaEmulator::emulatorTask()
         }
 
         const int genesisInputSampleRate = sega_gwenesis_get_audio_sample_rate();
-        const bool showFrameStats = _showFrameStats.load();
+        ESP_LOGI(kTag, "Mega Drive refresh=%d Hz native=%d Hz output=%d Hz",
+                 sega_gwenesis_get_refresh_rate(), genesisInputSampleRate, kGenesisOutputSampleRate);
+        const bool showFrameStats = _benchmark || _showFrameStats.load();
         if (!setupAudio(kGenesisOutputSampleRate)) {
             finish("Audio initialization failed.");
             return;
@@ -2093,7 +2281,7 @@ void SegaEmulator::emulatorTask()
 
         SegaVector<int16_t> nativeMixbuffer(SEGA_GWENESIS_AUDIO_BUFFER_LENGTH * 2);
         SegaVector<int16_t> outputMixbuffer(((kGenesisOutputSampleRate / 50) + 16) * 2);
-        int skipFrames = 0;
+        PlaybackClock playback(std::max(1, sega_gwenesis_get_refresh_rate()));
         int64_t fpsWindowStartUs = esp_timer_get_time();
         int64_t perfWindowStartUs = fpsWindowStartUs;
         uint32_t emulatedFrameCount = 0;
@@ -2108,6 +2296,8 @@ void SegaEmulator::emulatorTask()
         uint32_t renderMaxUs = 0;
         uint32_t audioMaxUs = 0;
 
+        uint32_t previousPicture = 0;
+        unsigned changedPictures = 0;
         setPlayerStatus("Running Mega Drive emulator");
         setPlayerFps(0, 0);
         sega_gwenesis_set_perf_stats_enabled(showFrameStats);
@@ -2122,17 +2312,12 @@ void SegaEmulator::emulatorTask()
             }
 
             const int64_t frameStartUs = esp_timer_get_time();
-            const bool drawFrame = (skipFrames == 0);
-            uint32_t touchMask = 0;
-            bool touchDetected = false;
-            if (readTouchInputMask(touchMask, &touchDetected)) {
-                _inputMask.store(touchMask);
-            }
-            updatePlayerControlsVisibility(touchDetected, frameStartUs);
-
+            const bool drawFrame = playback.shouldDraw(_framePresentationQueued.load());
             const uint32_t joypadActions = jc4880_joypad_consume_action_mask();
             const uint32_t joypadInputMask = jc4880_joypad_get_input_mask();
-            notify_display_idle_activity(keepDisplayAwake, touchDetected, joypadActions, joypadInputMask);
+            if (joypadActions || joypadInputMask) {
+                _joypadActive.store(true);
+            }
             if (joypadActions & JC4880_JOYPAD_ACTION_SAVE) {
                 _saveRequested.store(true);
                 setPlayerStatus("Saving state...");
@@ -2143,8 +2328,8 @@ void SegaEmulator::emulatorTask()
             if (joypadActions & JC4880_JOYPAD_ACTION_EXIT) {
                 _closingApp.store(false);
                 setPlayerStatus("Returning to the game list...");
-                bsp_extra_display_idle_notify_activity();
-                stopEmulation();
+                _stopRequested.store(true);
+                break;
             }
 
             sega_gwenesis_set_input_mask(_inputMask.load() | joypadInputMask);
@@ -2171,6 +2356,17 @@ void SegaEmulator::emulatorTask()
                 }
                 ++drawnFrameCount;
                 ++perfDrawnFrameCount;
+                if (_benchmark) {
+                    const auto *pixels = reinterpret_cast<const uint16_t *>(_emulatorBuffer + SEGA_GWENESIS_FRAME_OFFSET);
+                    uint32_t hash = 0;
+                    for (unsigned y = 8; y < 224; y += 16) {
+                        for (unsigned x = 8; x < 256; x += 16) {
+                            hash = hash * 33U + pixels[y * SEGA_GWENESIS_FRAME_STRIDE + x];
+                        }
+                    }
+                    changedPictures += hash != previousPicture;
+                    previousPicture = hash;
+                }
             }
 
             if (_saveRequested.exchange(false)) {
@@ -2193,37 +2389,20 @@ void SegaEmulator::emulatorTask()
                 }
             }
 
-            const int genesisRefreshRate = std::max(1, sega_gwenesis_get_refresh_rate());
             const size_t nativeSampleCount = sega_gwenesis_mix_audio_stereo(nativeMixbuffer.data(), nativeMixbuffer.size() / 2);
-            const size_t outputSampleCount = resample_stereo_frames(nativeMixbuffer.data(),
+            const size_t outputSampleCount = resample_genesis_frames(nativeMixbuffer.data(),
                                                                     nativeSampleCount,
                                                                     genesisInputSampleRate,
                                                                     kGenesisOutputSampleRate,
                                                                     outputMixbuffer.data(),
                                                                     outputMixbuffer.size() / 2);
-            if (outputSampleCount > 0) {
-                size_t written = 0;
-                if (showFrameStats) {
-                    const int64_t audioStartUs = esp_timer_get_time();
-                    bsp_extra_i2s_write(outputMixbuffer.data(), outputSampleCount * 2 * sizeof(int16_t), &written, 0);
-                    const uint32_t audioUs = static_cast<uint32_t>(std::max<int64_t>(0, esp_timer_get_time() - audioStartUs));
-                    audioTotalUs += audioUs;
-                    audioMaxUs = std::max(audioMaxUs, audioUs);
-                } else {
-                    bsp_extra_i2s_write(outputMixbuffer.data(), outputSampleCount * 2 * sizeof(int16_t), &written, 0);
-                }
+            const int64_t audioStartUs = esp_timer_get_time();
+            playback.submit(outputMixbuffer.data(), outputSampleCount, frameStartUs);
+            if (showFrameStats) {
+                const auto audioUs = static_cast<uint32_t>(esp_timer_get_time() - audioStartUs);
+                audioTotalUs += audioUs;
+                audioMaxUs = std::max(audioMaxUs, audioUs);
                 ++perfAudioWriteCount;
-            }
-
-            const int64_t elapsedUs = esp_timer_get_time() - frameStartUs;
-            const int64_t frameBudgetUs = (1000000LL / genesisRefreshRate) + 1500LL;
-            if (skipFrames == 0) {
-                if (elapsedUs > frameBudgetUs) {
-                    const int64_t overrunFrames = (elapsedUs + frameBudgetUs - 1) / frameBudgetUs;
-                    skipFrames = static_cast<int>(std::min<int64_t>(2, std::max<int64_t>(1, overrunFrames - 1)));
-                }
-            } else {
-                skipFrames--;
             }
 
             const int64_t nowUs = esp_timer_get_time();
@@ -2242,12 +2421,17 @@ void SegaEmulator::emulatorTask()
                 const uint64_t presentTotalUs = _presentTotalUs.exchange(0);
                 const uint32_t presentCount = _presentCount.exchange(0);
                 const uint32_t presentMaxUs = _presentMaxUs.exchange(0);
-                const uint32_t presentQueueBusyCount = _presentQueueBusyCount.exchange(0);
+                const uint32_t presentQueueBusyCount = playback.busy;
                 sega_gwenesis_perf_stats_t corePerfStats = {};
                 sega_gwenesis_get_perf_stats(&corePerfStats);
+                if (_benchmark) {
+                    sega_gwenesis_log_video_state();
+                    ESP_LOGI(kTag, "Game image changes=%u", changedPictures);
+                    changedPictures = 0;
+                }
                 sega_gwenesis_reset_perf_stats();
                 const uint32_t emuFpsTimes10 = static_cast<uint32_t>((perfEmulatedFrameCount * 10000000ULL) / perfWindowUs);
-                const uint32_t drawFpsTimes10 = static_cast<uint32_t>((perfDrawnFrameCount * 10000000ULL) / perfWindowUs);
+                const uint32_t drawFpsTimes10 = static_cast<uint32_t>((presentCount * 10000000ULL) / perfWindowUs);
                 const uint32_t coreAvgMs10 = perfEmulatedFrameCount > 0 ? static_cast<uint32_t>((coreTotalUs * 10ULL) / (1000ULL * perfEmulatedFrameCount)) : 0;
                 const uint32_t renderAvgMs10 = perfDrawnFrameCount > 0 ? static_cast<uint32_t>((renderTotalUs * 10ULL) / (1000ULL * perfDrawnFrameCount)) : 0;
                 const uint32_t audioAvgMs10 = perfAudioWriteCount > 0 ? static_cast<uint32_t>((audioTotalUs * 10ULL) / (1000ULL * perfAudioWriteCount)) : 0;
@@ -2284,6 +2468,7 @@ void SegaEmulator::emulatorTask()
                          static_cast<unsigned>(coreSynthAvgMs10 % 10),
                          static_cast<unsigned>(corePerfStats.synth_max_us / 1000));
 
+                playback.report(perfWindowUs);
                 perfWindowStartUs = nowUs;
                 perfEmulatedFrameCount = 0;
                 perfDrawnFrameCount = 0;
@@ -2297,6 +2482,7 @@ void SegaEmulator::emulatorTask()
             }
         }
 
+        playback.stop();
         sega_gwenesis_set_perf_stats_enabled(false);
 
         finish("Mega Drive emulator stopped.");
@@ -2336,12 +2522,8 @@ void SegaEmulator::emulatorTask()
         return;
     }
 
-    const TickType_t frameInterval = pdMS_TO_TICKS((sms.display == DISPLAY_NTSC) ? 17 : 20);
-    TickType_t lastWakeTime = xTaskGetTickCount();
     SegaVector<int16_t> mixbuffer(static_cast<size_t>(kSmsAudioSampleRate / 50) * 2);
-    int skipFrames = 0;
-    const int64_t smsRefreshRate = (sms.display == DISPLAY_NTSC) ? 60LL : 50LL;
-    const int64_t frameBudgetUs = (1000000LL / smsRefreshRate) + 1500LL;
+    PlaybackClock playback(sms.display == DISPLAY_NTSC ? 60 : 50);
     int64_t fpsWindowStartUs = esp_timer_get_time();
     int64_t perfWindowStartUs = fpsWindowStartUs;
     uint32_t emulatedFrameCount = 0;
@@ -2355,7 +2537,7 @@ void SegaEmulator::emulatorTask()
     uint32_t coreMaxUs = 0;
     uint32_t renderMaxUs = 0;
     uint32_t audioMaxUs = 0;
-    const bool showFrameStats = _showFrameStats.load();
+    const bool showFrameStats = _benchmark || _showFrameStats.load();
 
     setPlayerStatus("Running SMS/Game Gear emulator");
     setPlayerFps(0, 0);
@@ -2367,17 +2549,12 @@ void SegaEmulator::emulatorTask()
         }
 
         const int64_t frameStartUs = esp_timer_get_time();
-        const bool drawFrame = (skipFrames == 0);
-        uint32_t touchMask = 0;
-        bool touchDetected = false;
-        if (readTouchInputMask(touchMask, &touchDetected)) {
-            _inputMask.store(touchMask);
-        }
-        updatePlayerControlsVisibility(touchDetected, frameStartUs);
-
+        const bool drawFrame = playback.shouldDraw(_framePresentationQueued.load());
         const uint32_t joypadActions = jc4880_joypad_consume_action_mask();
         const uint32_t joypadInputMask = jc4880_joypad_get_input_mask();
-        notify_display_idle_activity(keepDisplayAwake, touchDetected, joypadActions, joypadInputMask);
+        if (joypadActions || joypadInputMask) {
+            _joypadActive.store(true);
+        }
         if (joypadActions & JC4880_JOYPAD_ACTION_SAVE) {
             _saveRequested.store(true);
             setPlayerStatus("Saving state...");
@@ -2388,11 +2565,11 @@ void SegaEmulator::emulatorTask()
         if (joypadActions & JC4880_JOYPAD_ACTION_EXIT) {
             _closingApp.store(false);
             setPlayerStatus("Returning to the game list...");
-            bsp_extra_display_idle_notify_activity();
-            stopEmulation();
+            _stopRequested.store(true);
+            break;
         }
 
-        updateSmsInputState();
+        updateSmsInputState(joypadInputMask);
         if (showFrameStats) {
             const int64_t coreStartUs = esp_timer_get_time();
             system_frame(drawFrame ? 0 : 1);
@@ -2438,8 +2615,8 @@ void SegaEmulator::emulatorTask()
             }
         }
 
-        if (snd.sample_count > 0) {
-            const size_t sampleCount = static_cast<size_t>(snd.sample_count);
+        const size_t sampleCount = static_cast<size_t>(std::max(0, static_cast<int>(snd.sample_count)));
+        if (sampleCount > 0) {
             if (mixbuffer.size() < sampleCount * 2) {
                 mixbuffer.resize(sampleCount * 2);
             }
@@ -2451,26 +2628,14 @@ void SegaEmulator::emulatorTask()
                 mixbuffer[i * 2] = static_cast<int16_t>(left);
                 mixbuffer[i * 2 + 1] = static_cast<int16_t>(right);
             }
-            size_t written = 0;
-            if (showFrameStats) {
-                const int64_t audioStartUs = esp_timer_get_time();
-                bsp_extra_i2s_write(mixbuffer.data(), sampleCount * 2 * sizeof(int16_t), &written, 0);
-                const uint32_t audioUs = static_cast<uint32_t>(std::max<int64_t>(0, esp_timer_get_time() - audioStartUs));
-                audioTotalUs += audioUs;
-                audioMaxUs = std::max(audioMaxUs, audioUs);
-            } else {
-                bsp_extra_i2s_write(mixbuffer.data(), sampleCount * 2 * sizeof(int16_t), &written, 0);
-            }
-            ++perfAudioWriteCount;
         }
-
-        const int64_t elapsedUs = esp_timer_get_time() - frameStartUs;
-        if (skipFrames == 0) {
-            if (elapsedUs > frameBudgetUs) {
-                skipFrames = 1;
-            }
-        } else {
-            skipFrames--;
+        const int64_t audioStartUs = esp_timer_get_time();
+        playback.submit(mixbuffer.data(), sampleCount, frameStartUs);
+        if (showFrameStats) {
+            const auto audioUs = static_cast<uint32_t>(esp_timer_get_time() - audioStartUs);
+            audioTotalUs += audioUs;
+            audioMaxUs = std::max(audioMaxUs, audioUs);
+            ++perfAudioWriteCount;
         }
 
         const int64_t nowUs = esp_timer_get_time();
@@ -2489,9 +2654,9 @@ void SegaEmulator::emulatorTask()
             const uint64_t presentTotalUs = _presentTotalUs.exchange(0);
             const uint32_t presentCount = _presentCount.exchange(0);
             const uint32_t presentMaxUs = _presentMaxUs.exchange(0);
-            const uint32_t presentQueueBusyCount = _presentQueueBusyCount.exchange(0);
+            const uint32_t presentQueueBusyCount = playback.busy;
             const uint32_t emuFpsTimes10 = static_cast<uint32_t>((perfEmulatedFrameCount * 10000000ULL) / perfWindowUs);
-            const uint32_t drawFpsTimes10 = static_cast<uint32_t>((perfDrawnFrameCount * 10000000ULL) / perfWindowUs);
+            const uint32_t drawFpsTimes10 = static_cast<uint32_t>((presentCount * 10000000ULL) / perfWindowUs);
             const uint32_t coreAvgMs10 = perfEmulatedFrameCount > 0 ? static_cast<uint32_t>((coreTotalUs * 10ULL) / (1000ULL * perfEmulatedFrameCount)) : 0;
             const uint32_t renderAvgMs10 = perfDrawnFrameCount > 0 ? static_cast<uint32_t>((renderTotalUs * 10ULL) / (1000ULL * perfDrawnFrameCount)) : 0;
             const uint32_t audioAvgMs10 = perfAudioWriteCount > 0 ? static_cast<uint32_t>((audioTotalUs * 10ULL) / (1000ULL * perfAudioWriteCount)) : 0;
@@ -2516,6 +2681,7 @@ void SegaEmulator::emulatorTask()
                      static_cast<unsigned>(presentMaxUs / 1000),
                      static_cast<unsigned>(presentQueueBusyCount));
 
+            playback.report(perfWindowUs);
             perfWindowStartUs = nowUs;
             perfEmulatedFrameCount = 0;
             perfDrawnFrameCount = 0;
@@ -2528,10 +2694,12 @@ void SegaEmulator::emulatorTask()
             audioMaxUs = 0;
         }
 
-        delay_for_frame(lastWakeTime, frameInterval);
     }
 
-    saveBatterySave();
+    playback.stop();
+    if (!_benchmark) {
+        saveBatterySave();
+    }
     finish("Emulator stopped.");
 }
 
@@ -2550,7 +2718,9 @@ void SegaEmulator::setPlayerStatus(const char *text)
     if (_playerStatus == nullptr) {
         return;
     }
-    bsp_display_lock(0);
+    if (!bsp_display_lock(2)) {
+        return;
+    }
     lv_label_set_text(_playerStatus, text);
     bsp_display_unlock();
 }
@@ -2561,7 +2731,9 @@ void SegaEmulator::setPlayerFps(uint32_t emulatedFpsTimes10, uint32_t drawnFpsTi
         return;
     }
 
-    bsp_display_lock(0);
+    if (!bsp_display_lock(2)) {
+        return;
+    }
     if (!_showFrameStats.load()) {
         lv_obj_add_flag(_playerFps, LV_OBJ_FLAG_HIDDEN);
         bsp_display_unlock();
@@ -2584,7 +2756,9 @@ void SegaEmulator::setPlayerLoadButtonEnabled(bool enabled)
         return;
     }
 
-    bsp_display_lock(0);
+    if (!bsp_display_lock(2)) {
+        return;
+    }
     if (enabled) {
         lv_obj_clear_state(_loadButton, LV_STATE_DISABLED);
         lv_obj_set_style_bg_opa(_loadButton, kOverlayButtonOpacity, 0);
@@ -2601,7 +2775,10 @@ void SegaEmulator::requestLoadStatePicker()
         return;
     }
 
-    bsp_display_lock(0);
+    if (!bsp_display_lock(2)) {
+        _loadMenuQueued.store(false);
+        return;
+    }
     const lv_res_t result = lv_async_call(showLoadStatePickerAsync, this);
     bsp_display_unlock();
 
@@ -2916,25 +3093,46 @@ void SegaEmulator::setIndexingOverlayVisible(bool visible)
 void SegaEmulator::resetPerformanceStats()
 {
     _framePresentationQueued.store(false);
+    _buffersToClear = 2;
     _presentTotalUs.store(0);
     _presentCount.store(0);
     _presentMaxUs.store(0);
-    _presentQueueBusyCount.store(0);
 }
 
-bool SegaEmulator::queueFramePresentation()
+// LVGL owns the display and touch controller. Hand off a completed back
+// buffer without ever waiting for LVGL while holding the frame mutex.
+void SegaEmulator::onPlayerTimer(lv_timer_t *timer)
 {
-    if (!_framePresentationQueued.exchange(true)) {
-        if (queue_lvgl_async_locked(presentFrameAsync, this)) {
-            return true;
+    auto *app = static_cast<SegaEmulator *>(timer->user_data);
+    if (!app->_running.load()) {
+        lv_timer_pause(timer);
+        if (app->_finishUiQueued.load()) {
+            app->finishEmulationOnUiThread();
         }
-
-        _framePresentationQueued.store(false);
-        return false;
+        return;
     }
-
-    _presentQueueBusyCount.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    if (app->_stopRequested.load() || app->_loadMenuActive.load() || lv_scr_act() != app->_playerScreen) {
+        return;
+    }
+    if (app->_framePresentationQueued.load() && !app->_scaling.load()) {
+        app->presentFrameOnUiThread();
+    }
+    const int64_t now = esp_timer_get_time();
+    if (now - app->_lastTouchPollUs < 15000) {
+        return;
+    }
+    app->_lastTouchPollUs = now;
+    uint32_t mask = 0;
+    bool touched = false;
+    if (app->readTouchInputMask(mask, &touched)) {
+        app->_inputMask.store(mask);
+    }
+    app->updatePlayerControlsVisibility(touched, now);
+    if ((now - app->_lastActivityUs >= 250000) &&
+        (app->_joypadActive.exchange(false) || touched || app->_keepDisplayAwake.load())) {
+        bsp_extra_display_idle_notify_activity();
+        app->_lastActivityUs = now;
+    }
 }
 
 void SegaEmulator::renderCurrentFrame()
@@ -2945,7 +3143,24 @@ void SegaEmulator::renderCurrentFrame()
         return;
     }
 
-    memset(targetBuffer, 0, sizeof(lv_color_t) * kCanvasWidth * kCanvasHeight);
+    // The scaler overwrites the game rectangle. Only clear letterboxing
+    // when either physical buffer first sees a different source geometry.
+    auto prepareCanvas = [this, targetBuffer](int width, int height) {
+        if (width != _lastSourceWidth || height != _lastSourceHeight) {
+            _lastSourceWidth = width;
+            _lastSourceHeight = height;
+            _buffersToClear = 2;
+        }
+        if (_buffersToClear > 0) {
+            const size_t bytes = sizeof(lv_color_t) * kCanvasWidth * kCanvasHeight;
+            memset(targetBuffer, 0, bytes);
+            if (_ppaHandle) {
+                // PPA invalidates entire rows, including the letterbox margins.
+                esp_cache_msync(targetBuffer, bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+            }
+            --_buffersToClear;
+        }
+    };
 
     if (_currentCore == EmulatorCore::Gwenesis) {
         const int srcWidth = std::max(1, sega_gwenesis_get_screen_width());
@@ -2959,13 +3174,8 @@ void SegaEmulator::renderCurrentFrame()
         const int dstOffsetX = drawRect.x;
         const int dstOffsetY = drawRect.y;
 
-        for (int y = 0; y < srcHeight; ++y) {
-            lv_color_t *dstRow = _ppaSourceBuffer + (y * srcWidth);
-            const lv_color_t *srcRow = src + (y * SEGA_GWENESIS_FRAME_STRIDE);
-            memcpy(dstRow, srcRow, static_cast<size_t>(srcWidth) * sizeof(lv_color_t));
-        }
-
-        if ((_ppaHandle != nullptr) && rotateFrameWithPpa(_ppaSourceBuffer,
+        prepareCanvas(srcWidth, srcHeight);
+        if ((_ppaHandle != nullptr) && rotateFrameWithPpa(src,
                                                           srcWidth,
                                                           srcHeight,
                                                           targetBuffer,
@@ -2973,7 +3183,7 @@ void SegaEmulator::renderCurrentFrame()
                                                           dstOffsetY,
                                                           dstWidth,
                                                           dstHeight)) {
-            queueFramePresentation();
+            _framePresentationQueued.store(true);
             return;
         }
 
@@ -2995,7 +3205,7 @@ void SegaEmulator::renderCurrentFrame()
             }
         }
 
-        queueFramePresentation();
+        _framePresentationQueued.store(true);
         return;
     }
 
@@ -3015,6 +3225,7 @@ void SegaEmulator::renderCurrentFrame()
     const int dstOffsetX = drawRect.x;
     const int dstOffsetY = drawRect.y;
 
+    prepareCanvas(srcWidth, srcHeight);
     for (int y = 0; y < srcHeight; ++y) {
         lv_color_t *dstRow = _ppaSourceBuffer + (y * srcWidth);
         const uint8_t *srcRow = src + (y * bitmap.pitch);
@@ -3031,7 +3242,7 @@ void SegaEmulator::renderCurrentFrame()
                                                       dstOffsetY,
                                                       dstWidth,
                                                       dstHeight)) {
-        queueFramePresentation();
+        _framePresentationQueued.store(true);
         return;
     }
 
@@ -3053,7 +3264,7 @@ void SegaEmulator::renderCurrentFrame()
         }
     }
 
-    queueFramePresentation();
+    _framePresentationQueued.store(true);
 }
 
 bool SegaEmulator::rotateFrameWithPpa(const lv_color_t *sourceBuffer,
@@ -3072,7 +3283,7 @@ bool SegaEmulator::rotateFrameWithPpa(const lv_color_t *sourceBuffer,
 
     ppa_in_pic_blk_config_t inputConfig = {};
     inputConfig.buffer = sourceBuffer;
-    inputConfig.pic_w = sourceWidth;
+    inputConfig.pic_w = (_currentCore == EmulatorCore::Gwenesis) ? SEGA_GWENESIS_FRAME_STRIDE : sourceWidth;
     inputConfig.pic_h = sourceHeight;
     inputConfig.block_w = sourceWidth;
     inputConfig.block_h = sourceHeight;
@@ -3104,17 +3315,16 @@ bool SegaEmulator::rotateFrameWithPpa(const lv_color_t *sourceBuffer,
     }
     operConfig.rgb_swap = 0;
     operConfig.byte_swap = 0;
-    operConfig.mode = PPA_TRANS_MODE_BLOCKING;
-
-    return ppa_do_scale_rotate_mirror(_ppaHandle, &operConfig) == ESP_OK;
-}
-
-void SegaEmulator::presentFrameAsync(void *context)
-{
-    auto *app = static_cast<SegaEmulator *>(context);
-    if (app != nullptr) {
-        app->presentFrameOnUiThread();
+    // Keep the source and back buffer reserved until the scaler completes.
+    // The next emulated frame can run the CPU and sound chips in parallel.
+    operConfig.mode = _asyncScale ? PPA_TRANS_MODE_NON_BLOCKING : PPA_TRANS_MODE_BLOCKING;
+    operConfig.user_data = this;
+    _scaling.store(_asyncScale);
+    if (ppa_do_scale_rotate_mirror(_ppaHandle, &operConfig) != ESP_OK) {
+        _scaling.store(false);
+        return false;
     }
+    return true;
 }
 
 void SegaEmulator::presentFrameOnUiThread()
@@ -3128,10 +3338,8 @@ void SegaEmulator::presentFrameOnUiThread()
 
     std::swap(_canvasFrontBuffer, _canvasBackBuffer);
 
-    bsp_display_lock(0);
     lv_canvas_set_buffer(_canvas, _canvasFrontBuffer, kCanvasWidth, kCanvasHeight, LV_IMG_CF_TRUE_COLOR);
     lv_obj_invalidate(_canvas);
-    bsp_display_unlock();
 
     const uint32_t presentUs = static_cast<uint32_t>(std::max<int64_t>(0, esp_timer_get_time() - presentStartUs));
     _presentTotalUs.fetch_add(presentUs, std::memory_order_relaxed);
@@ -3142,14 +3350,6 @@ void SegaEmulator::presentFrameOnUiThread()
     }
 
     _framePresentationQueued.store(false);
-}
-
-void SegaEmulator::finishEmulationAsync(void *context)
-{
-    auto *app = static_cast<SegaEmulator *>(context);
-    if (app != nullptr) {
-        app->finishEmulationOnUiThread();
-    }
 }
 
 void SegaEmulator::finishEmulationOnUiThread()
@@ -3165,9 +3365,9 @@ void SegaEmulator::finishEmulationOnUiThread()
     _finishUiQueued.store(false);
 }
 
-void SegaEmulator::updateSmsInputState()
+void SegaEmulator::updateSmsInputState(uint32_t joypadInputMask)
 {
-    const uint32_t state = _inputMask.load() | jc4880_joypad_get_input_mask();
+    const uint32_t state = _inputMask.load() | joypadInputMask;
     input.pad[0] = 0;
     input.pad[1] = 0;
     input.system = 0;
@@ -4021,7 +4221,8 @@ void SegaEmulator::onPlayerActionEvent(lv_event_t *event)
     if (target == app->_exitButton) {
         app->_closingApp.store(false);
         app->setPlayerStatus("Returning to the game list...");
-        app->stopEmulation();
+        // Let the player timer switch screens after the final audio write.
+        app->_stopRequested.store(true);
     }
 }
 

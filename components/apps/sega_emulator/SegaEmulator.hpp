@@ -80,6 +80,8 @@ public:
     bool back() override;
     bool close() override;
     bool cleanResource() override;
+    bool startBenchmark(const char *filter);
+    bool stopBenchmark();
 
 private:
     enum class EmulatorCore {
@@ -145,8 +147,7 @@ private:
     static void onPlayerScreenDeleted(lv_event_t *event);
     static void emulatorTaskEntry(void *context);
     static void indexingTaskEntry(void *context);
-    static void presentFrameAsync(void *context);
-    static void finishEmulationAsync(void *context);
+    static void onPlayerTimer(lv_timer_t *timer);
     static void indexingProgressAsync(void *context);
     static void indexingFinishedAsync(void *context);
     static void showLoadStatePickerAsync(void *context);
@@ -167,7 +168,7 @@ private:
     void indexingTask(bool forceReindex);
     void updateIndexingProgressOnUiThread();
     void finishIndexingOnUiThread();
-    void startRom(const SegaString &path, const SegaString &name);
+    void startRom(const SegaString &path, const SegaString &name, bool benchmark = false);
     void stopEmulation();
     void emulatorTask();
     void setBrowserStatus(const char *text);
@@ -181,7 +182,6 @@ private:
     void setBrowserChrome();
     void restoreHomeChrome();
     void setIndexingOverlayVisible(bool visible);
-    bool queueFramePresentation();
     void resetPerformanceStats();
     void renderCurrentFrame();
     bool rotateFrameWithPpa(const lv_color_t *sourceBuffer,
@@ -194,7 +194,7 @@ private:
                             int dstHeight);
     void presentFrameOnUiThread();
     void finishEmulationOnUiThread();
-    void updateSmsInputState();
+    void updateSmsInputState(uint32_t joypadInputMask);
     void cachePlayerControlRegions();
     bool readTouchInputMask(uint32_t &mask, bool *touchDetected = nullptr) const;
     bool shouldAutoHidePlayerControls() const;
@@ -268,7 +268,10 @@ private:
     std::atomic<bool> _running{false};
     std::atomic<bool> _stopRequested{false};
     std::atomic<uint32_t> _inputMask{0};
-    TaskHandle_t _emulatorTask = nullptr;
+    lv_timer_t *_playerTimer = nullptr;
+    int _lastSourceWidth = 0;
+    int _lastSourceHeight = 0;
+    int _buffersToClear = 2;
     TaskHandle_t _indexTask = nullptr;
     std::atomic<bool> _indexing{false};
     std::atomic<bool> _closingApp{false};
@@ -295,10 +298,16 @@ private:
     ppa_client_handle_t _ppaHandle = nullptr;
     size_t _cacheLineSize = 0;
     std::atomic<bool> _framePresentationQueued{false};
+    std::atomic<bool> _scaling{false};
+    bool _asyncScale = false;
+    int64_t _lastTouchPollUs = 0;
     std::atomic<uint64_t> _presentTotalUs{0};
     std::atomic<uint32_t> _presentCount{0};
     std::atomic<uint32_t> _presentMaxUs{0};
-    std::atomic<uint32_t> _presentQueueBusyCount{0};
+    std::atomic<bool> _keepDisplayAwake{true};
+    std::atomic<bool> _joypadActive{false};
+    int64_t _lastActivityUs = 0;
+    bool _benchmark = false;
     std::mutex _frameBufferMutex;
     std::mutex _indexStateMutex;
     std::mutex _saveStateMutex;

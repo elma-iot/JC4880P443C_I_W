@@ -51,6 +51,34 @@ From the project root, run `python tools/joypad_layout/server.py` with Pillow in
 
 ![Joypad layout configurator](../User_Manual/webconfigurator.jpg)
 
+## SEGA playback
+
+Enable **Show FPS Overlay** in the game list. **EMU** measures the speed of the emulated console. It should stay near 60 for NTSC or 50 for PAL. **DRW** measures video frames. The player can skip a redraw while it keeps the CPU and sound chips running.
+
+To check Mega Drive interlace mode 2, let Sonic the Hedgehog 2 run past the title screen without pressing Start. Both halves of the two-player demo should stay visible and move independently. The renderer reads the appropriate even or odd rows of each 8 × 16 tile and sprite for the current field. No games are included with the firmware.
+
+To measure an indexed game over USB, open **SEGA Emulator** and leave it on the game list. Use the 115200 baud console and replace `<title>` with a distinctive part of the game name.
+
+```text
+sega.bench <title>
+sega.stop
+```
+
+The first command starts the first matching title and reports two-second timing windows. The second ends the benchmark. Benchmark mode skips the recently played update and automatic battery save. **PCM rate** counts stereo frames accepted per second by the audio driver, with a target of 44,100. **gap_max_us** measures the longest time between the end of one audio write and the start of the next. **errors** counts failed or incomplete writes. These values measure software timing. Check the speaker as well.
+
+In a Mega Drive benchmark, **Game image changes** counts changes at sampled points in the game image during each reporting window. It can read zero on a static screen. Check the actual display for correct colors, orientation and motion.
+
+To test PAL and NTSC audio timing, buffer limits, progressive video and interlaced video, use CMake with a native C compiler.
+
+```powershell
+cmake -S tests/sega_audio -B build/sega_audio
+cmake --build build/sega_audio --config Release
+ctest --test-dir build/sega_audio -C Release --output-on-failure
+cmake -S tests/sega_video -B build/sega_video
+cmake --build build/sega_video --config Release
+ctest --test-dir build/sega_video -C Release --output-on-failure
+```
+
 ## LoRa Mesh
 
 LoRa Mesh exchanges messages between devices running compatible ELMA-IoT firmware. It uses its own packet format. It has no Meshtastic, MeshCore, LoRaWAN or internet gateway support.

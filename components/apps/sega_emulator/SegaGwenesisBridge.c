@@ -16,6 +16,11 @@ extern int zclk;
 int system_clock = 0;
 int scan_line = 0;
 
+_Static_assert(GWENESIS_AUDIO_BUFFER_LENGTH_NTSC <= GWENESIS_AUDIO_BUFFER_LENGTH_PAL,
+               "Both synth buffers must fit the longest frame");
+_Static_assert(SEGA_GWENESIS_AUDIO_BUFFER_LENGTH >= GWENESIS_AUDIO_BUFFER_LENGTH_PAL,
+               "The stereo mixer must fit the longest frame");
+
 EXT_RAM_BSS_ATTR int16_t gwenesis_sn76489_buffer[GWENESIS_AUDIO_BUFFER_LENGTH_PAL] = {0};
 int sn76489_index = 0;
 int sn76489_clock = 0;
@@ -186,7 +191,7 @@ bool sega_gwenesis_load_rom(const char *path, uint8_t *framebuffer, size_t frame
     sega_gwenesis_shutdown();
 
     if ((file == NULL) || (framebuffer == NULL) ||
-        (framebuffer_size < (SEGA_GWENESIS_FRAME_OFFSET + (SEGA_GWENESIS_FRAME_STRIDE * SEGA_GWENESIS_FRAME_HEIGHT)))) {
+        (framebuffer_size < (SEGA_GWENESIS_FRAME_OFFSET + (SEGA_GWENESIS_FRAME_STRIDE * SEGA_GWENESIS_FRAME_HEIGHT * SEGA_GWENESIS_FRAME_BYTES_PER_PIXEL)))) {
         if (file != NULL) {
             fclose(file);
         }
@@ -320,16 +325,34 @@ void sega_gwenesis_set_perf_stats_enabled(bool enabled)
     }
 }
 
+void sega_gwenesis_log_video_state(void)
+{
+    extern unsigned char gwenesis_vdp_regs[0x20];
+    printf("VDP r0=%02x r1=%02x r12=%02x status=%04x\n",
+           gwenesis_vdp_regs[0], gwenesis_vdp_regs[1], gwenesis_vdp_regs[12],
+           gwenesis_vdp_get_status());
+}
+
 void sega_gwenesis_run_frame(bool draw_frame)
 {
     extern unsigned char gwenesis_vdp_regs[0x20];
-    extern unsigned int gwenesis_vdp_status;
+    extern unsigned short gwenesis_vdp_status;
     extern int screen_width;
     extern int screen_height;
     extern int hint_pending;
 
-    const int lines_per_frame = REG1_PAL ? LINES_PER_FRAME_PAL : LINES_PER_FRAME_NTSC;
+    // Sample across odd and even fields without timing every scanline during normal play.
+    static uint32_t profile_phase;
+    const bool profile = s_perf_stats_enabled && (profile_phase++ % 17U == 0);
+    // The VDP height bit selects visible lines. Even a 224-line PAL game
+    // needs the full PAL frame clock for CPU execution and sound generation.
+    const int lines_per_frame = gwenesis_runtime_mode_pal ? LINES_PER_FRAME_PAL : LINES_PER_FRAME_NTSC;
     int hint_counter = gwenesis_vdp_regs[10];
+    if (gwenesis_vdp_regs[12] & 0x02) {
+        gwenesis_vdp_status ^= STATUS_ODDFRAME;
+    } else {
+        gwenesis_vdp_status &= ~STATUS_ODDFRAME;
+    }
 
     screen_width = REG12_MODE_H40 ? 320 : 256;
     screen_height = REG1_PAL ? 240 : 224;
@@ -351,7 +374,7 @@ void sega_gwenesis_run_frame(bool draw_frame)
     uint32_t synthMaxUs = 0;
 
     while (scan_line < lines_per_frame) {
-        if (s_perf_stats_enabled) {
+        if (profile) {
             int64_t sectionStartUs = esp_timer_get_time();
             m68k_run(system_clock + VDP_CYCLES_PER_LINE);
             z80_run(system_clock + VDP_CYCLES_PER_LINE);
@@ -420,7 +443,7 @@ void sega_gwenesis_run_frame(bool draw_frame)
     }
 
     if (GWENESIS_AUDIO_ACCURATE == 1) {
-        if (s_perf_stats_enabled) {
+        if (profile) {
             const int64_t synthStartUs = esp_timer_get_time();
             gwenesis_SN76489_run(system_clock);
             ym2612_run(system_clock);
@@ -435,7 +458,7 @@ void sega_gwenesis_run_frame(bool draw_frame)
 
     m68k.cycles -= system_clock;
 
-    if (s_perf_stats_enabled) {
+    if (profile) {
         s_perf_stats.cpu_time_us += cpuTimeUs;
         s_perf_stats.render_time_us += renderTimeUs;
         s_perf_stats.synth_time_us += synthTimeUs;
@@ -499,7 +522,10 @@ int sega_gwenesis_get_screen_height(void)
 
 int sega_gwenesis_get_audio_sample_rate(void)
 {
-    return gwenesis_runtime_mode_pal ? GWENESIS_AUDIO_FREQ_PAL : GWENESIS_AUDIO_FREQ_NTSC;
+    // Match the sample counts used by power_on() for the PSG and the
+    // integer video rates used by the audio-paced emulator loop.
+    return gwenesis_runtime_mode_pal ? GWENESIS_AUDIO_BUFFER_LENGTH_PAL * GWENESIS_REFRESH_RATE_PAL
+                                     : GWENESIS_AUDIO_BUFFER_LENGTH_NTSC * GWENESIS_REFRESH_RATE_NTSC;
 }
 
 int sega_gwenesis_get_refresh_rate(void)

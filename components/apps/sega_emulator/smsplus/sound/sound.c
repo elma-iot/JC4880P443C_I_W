@@ -29,7 +29,7 @@ snd_t snd;
 // static int16 **fm_buffer;
 static int16 **psg_buffer;
 static int lines_per_frame;
-static int samples_per_line;
+static int frame_sample_remainder;
 
 
 int sound_init(void)
@@ -76,15 +76,15 @@ int sound_init(void)
   // if(!snd.mixer_callback)
   //   snd.mixer_callback = sound_mixer_callback;
 
-  /* Calculate number of samples generated per frame */
-  snd.sample_count = (snd.sample_rate / snd.fps) + 1;
-  snd.buffer_size = snd.sample_count * 2;
+  /* Reserve the longest frame, but only synthesize samples due this frame. */
+  snd.sample_count = snd.sample_rate / snd.fps;
+  snd.buffer_size = ((snd.sample_rate + snd.fps - 1) / snd.fps) * sizeof(int16);
   MESSAGE_INFO("sample_count=%d fps=%d (actual=%f)\n", snd.sample_count, snd.fps, (float)snd.sample_rate / snd.fps);
 
   /* Prepare incremental info */
   snd.done_so_far = 0;
-  lines_per_frame = (sms.display == DISPLAY_NTSC) ? 262 : 313;
-  samples_per_line = snd.sample_count / lines_per_frame;
+  lines_per_frame = vdp.lpf;
+  frame_sample_remainder = 0;
 
   /* Allocate emulated sound streams */
   for(i = 0; i < STREAM_MAX; i++)
@@ -135,6 +135,9 @@ void sound_shutdown(void)
   if(!snd.enabled)
     return;
 
+  snd.enabled = 0;
+  snd.sample_count = 0;
+
   /* Free emulated sound streams */
   for(i = 0; i < STREAM_MAX; i++)
   {
@@ -183,53 +186,31 @@ void sound_reset(void)
 void sound_update(int line)
 {
   int16 *psg[2];
-  // int16 *fm[2];
 
-  if(!snd.enabled)
+  if(!snd.enabled || line < 0 || line >= lines_per_frame)
     return;
 
-  /* Finish buffers at end of frame */
-  if(line == lines_per_frame - 1)
+  if(line == 0)
   {
-    psg[0] = psg_buffer[0] + snd.done_so_far;
-    psg[1] = psg_buffer[1] + snd.done_so_far;
-    // fm[0]  = fm_buffer[0] + snd.done_so_far;
-    // fm[1]  = fm_buffer[1] + snd.done_so_far;
-
-    /* Generate SN76489 sample data */
-    SN76489_Update(0, psg, snd.sample_count - snd.done_so_far);
-
-#if 0
-    /* Generate YM2413 sample data */
-    FM_Update(fm, snd.sample_count - snd.done_so_far);
-#endif
-
-    /* Mix streams into output buffer */
-    if (snd.mixer_callback)
-      snd.mixer_callback(snd.stream, snd.output, snd.sample_count);
-
-    /* Reset */
+    frame_sample_remainder += snd.sample_rate;
+    snd.sample_count = frame_sample_remainder / snd.fps;
+    frame_sample_remainder %= snd.fps;
     snd.done_so_far = 0;
   }
-  else
+
+  /* Keep PSG register changes aligned with each scanline. The last line
+     ends exactly at sample_count, including for fractional samples per line. */
+  const int end = (line + 1) * snd.sample_count / lines_per_frame;
+  if(end > snd.done_so_far)
   {
-    /* Do a tiny bit */
     psg[0] = psg_buffer[0] + snd.done_so_far;
     psg[1] = psg_buffer[1] + snd.done_so_far;
-    // fm[0]  = fm_buffer[0] + snd.done_so_far;
-    // fm[1]  = fm_buffer[1] + snd.done_so_far;
-
-    /* Generate SN76489 sample data */
-    SN76489_Update(0, psg, samples_per_line);
-
-#if 0
-    /* Generate YM2413 sample data */
-    FM_Update(fm, samples_per_line);
-#endif
-
-    /* Sum total */
-    snd.done_so_far += samples_per_line;
+    SN76489_Update(0, psg, end - snd.done_so_far);
+    snd.done_so_far = end;
   }
+
+  if(line == lines_per_frame - 1 && snd.mixer_callback)
+    snd.mixer_callback(snd.stream, snd.output, snd.sample_count);
 }
 
 /* Generic FM+PSG stereo mixer callback */

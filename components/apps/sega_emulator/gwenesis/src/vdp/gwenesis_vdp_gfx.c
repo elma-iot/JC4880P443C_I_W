@@ -49,6 +49,19 @@ extern unsigned char *VRAM;
 extern unsigned short CRAM[];            // CRAM - Palettes
 extern unsigned char SAT_CACHE[]__attribute__((aligned(4)));        // Sprite cache
 extern unsigned char gwenesis_vdp_regs[]; // Registers
+extern unsigned short gwenesis_vdp_status;
+
+static inline bool vdp_double_height(void)
+{
+  return (gwenesis_vdp_regs[12] & 6) == 6;
+}
+
+// Present one field at the native canvas height. Interlace 2 stores both
+// fields in each 8x16 pattern, with independent even and odd scanlines.
+static inline int vdp_field_line(int line)
+{
+  return vdp_double_height() ? line * 2 + !!(gwenesis_vdp_status & STATUS_ODDFRAME) : line;
+}
 
 extern unsigned short CRAM565[];    // CRAM - Palettes
 
@@ -67,8 +80,8 @@ static uint16_t *screen_buffer=0;
 
 enum { PIX_OVERFLOW = 32 };
 
-static EXT_RAM_BSS_ATTR uint8_t render_buffer[SCREEN_WIDTH + PIX_OVERFLOW*2];
-static EXT_RAM_BSS_ATTR uint8_t sprite_buffer[SCREEN_WIDTH + PIX_OVERFLOW*2];
+static uint8_t render_buffer[SCREEN_WIDTH + PIX_OVERFLOW*2];
+static uint8_t sprite_buffer[SCREEN_WIDTH + PIX_OVERFLOW*2];
 
 // Define VIDEO MODE
 static int mode_h40;
@@ -395,30 +408,19 @@ draw_pattern_fliph_planeAoverB(uint8_t *scr, uint32_t p, uint8_t attrs) {
  *
  ******************************************************************************/
 static inline __attribute__((always_inline))
-void draw_pattern_sprite(uint8_t *scr, uint16_t name, int paty) {
-
-  // uint16_t pat_addr = name << 5; //name * 32;
-  // uint8_t pat_palette = BITS(name, 13, 2);
-  // //unsigned int is_pat_pri = name & 0x8000;
-  // uint8_t *pattern = VRAM + pat_addr;
- // uint8_t attrs = (pat_palette << 4) | ((name & 0x8000) ? PIXATTR_SPRITE_HIPRI : PIXATTR_SPRITE);
-  uint8_t attrs = ( (name & 0x6000 ) >> 9 ) + ((name & 0x8000) >> 8) + PIXATTR_SPRITE;
-
-  unsigned int  pattern;
-
-  // Vertical flip ?
-  // if (name & 0x1000)
-  //   pattern += (7 - paty) * 4;
-  // else
-  //   pattern += paty * 4;
-
-  // unsigned int  pattern;
-
-  // Vertical flip ?
+unsigned int vdp_pattern_row(uint16_t name, int paty, int tile_shift) {
+  // Mode 2 uses 8x16 patterns. Wrap the byte address at 64 KiB,
+  // giving 10 pattern bits in mode 2 and 11 for ordinary 8x8 tiles.
   if (name & 0x1000)
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + ((7 - paty) * 4)); //) pat_addr;
-  else
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + (paty * 4));
+    paty ^= (1 << tile_shift) - 1;
+  const uint16_t addr = (uint16_t)((name << (tile_shift + 2)) | (paty << 2));
+  return *(unsigned int *)(VRAM + addr);
+}
+
+static inline __attribute__((always_inline))
+void draw_pattern_sprite(uint8_t *scr, uint16_t name, int paty, int tile_shift) {
+  uint8_t attrs = ( (name & 0x6000 ) >> 9 ) + ((name & 0x8000) >> 8) + PIXATTR_SPRITE;
+  const unsigned int pattern = vdp_pattern_row(name, paty, tile_shift);
 
   // Horizontal flip ?
   if (name & 0x0800)
@@ -428,31 +430,9 @@ void draw_pattern_sprite(uint8_t *scr, uint16_t name, int paty) {
 }
 
 static inline __attribute__((always_inline))
-void draw_pattern_sprite_over_planes(uint8_t *scr, uint16_t name, int paty) {
-
-  // uint16_t pat_addr = name << 5 ; //* 32;
-  // int pat_palette = BITS(name, 13, 2);
-  // int is_pat_pri = name & 0x8000;
-  // uint8_t *pattern = VRAM + pat_addr;
-  // uint8_t attrs = (pat_palette << 4) | (is_pat_pri ? PIXATTR_SPRITE_HIPRI : PIXATTR_SPRITE);
-
-  // Vertical flip ?
-  // if (name & 0x1000)
-  //   pattern += (7 - paty) * 4;
-  // else
-  //   pattern += paty * 4;
-
-  //uint8_t attrs = ( (name & 0x6000 ) >> 9 ) | ((name & 0x8000) ? PIXATTR_SPRITE_HIPRI : PIXATTR_SPRITE);
+void draw_pattern_sprite_over_planes(uint8_t *scr, uint16_t name, int paty, int tile_shift) {
   uint8_t attrs = ( (name & 0x6000 ) >> 9 ) + ((name & 0x8000) >> 8) + PIXATTR_SPRITE;
-  //uint8_t attrs = ( (name >>9) & 0x70 ) | PIXATTR_SPRITE;
-
-  unsigned int  pattern;
-
-  // Vertical flip ?
-  if (name & 0x1000)
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + ((7 - paty) * 4)); //) pat_addr;
-  else
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + (paty * 4));
+  const unsigned int pattern = vdp_pattern_row(name, paty, tile_shift);
 
   // Horizontal flip ?
   if (name & 0x0800)
@@ -462,25 +442,9 @@ void draw_pattern_sprite_over_planes(uint8_t *scr, uint16_t name, int paty) {
 }
 
 static inline __attribute__((always_inline))
-void draw_pattern_planeB(uint8_t *scr, uint16_t name, int paty) {
- // uint16_t pat_addr = name  << 5; // * 32;
- // uint8_t pat_palette = BITS(name, 13, 2);
- // unsigned int is_pat_pri = name & 0x8000;
-  //uint8_t *pattern = VRAM + pat_addr;
-
-  uint8_t attrs = ( (name & 0x6000 ) >> 9 ) + ((name & 0x8000) >> 8);
-
-  unsigned int  pattern;
-
-  // Vertical flip ?
-  if (name & 0x1000)
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + ((7 - paty) * 4)); //) pat_addr;
-  else
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + (paty * 4));
-
-//  if ((*(unsigned int *)pattern) == 0 ) return;
- // uint8_t *pattern = VRAM + ((name << 5) & 0xFFFF); //) pat_addr;
-  //uint32_t pattern = VRAM[(name & 0x07FF) << 5]; //) pat_addr;
+void draw_pattern_planeB(uint8_t *scr, uint16_t name, int paty, int tile_shift) {
+  const uint8_t attrs = ((name & 0x6000) >> 9) + ((name & 0x8000) >> 8);
+  const unsigned int pattern = vdp_pattern_row(name, paty, tile_shift);
 
   // Horizontal flip ?
   if (name & 0x0800)
@@ -492,30 +456,9 @@ void draw_pattern_planeB(uint8_t *scr, uint16_t name, int paty) {
 }
 
 static inline __attribute__((always_inline))
-void draw_pattern_planeA(uint8_t *scr, uint16_t name, int paty) {
-  // uint16_t pat_addr = name << 5; //* 32;
-  // uint8_t pat_palette = BITS(name, 13, 2);
-  // unsigned int is_pat_pri = name & 0x8000;
-  // uint8_t *pattern = VRAM + pat_addr;
-
-    uint8_t attrs = ( (name & 0x6000 ) >> 9 ) + ((name & 0x8000) >> 8);
-
-
-
-
-  unsigned int  pattern;
-
-  // Vertical flip ?
-  // if (name & 0x1000)
-  //   pattern += (7 - paty) * 4;
-  // else
-  //   pattern += paty * 4;
-
-  // Vertical flip ?
-  if (name & 0x1000)
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + ((7 - paty) * 4)); //) pat_addr;
-  else
-    pattern = *(unsigned int *)(VRAM + ((name & 0x07FF) << 5) + (paty * 4));
+void draw_pattern_planeA(uint8_t *scr, uint16_t name, int paty, int tile_shift) {
+  const uint8_t attrs = ((name & 0x6000) >> 9) + ((name & 0x8000) >> 8);
+  const unsigned int pattern = vdp_pattern_row(name, paty, tile_shift);
 
   // Horizontal flip ?
   if (name & 0x0800)
@@ -563,49 +506,39 @@ unsigned int get_hscroll_vram(int line)
 }
 /******************************************************************************
  *
- *  Render PLANE B on screen line
+ *  Render the scrolling part of plane A or B
  *
  ******************************************************************************/
- //__attribute__((optimize("unroll-loops")))
 static inline __attribute__((always_inline))
-void draw_line_b(int line)
+void draw_plane(bool plane_a, uint8_t *pos, uint8_t *end, unsigned int hscroll,
+                int field_line, int tile_shift)
 {
-  uint8_t *scr  = &render_buffer[PIX_OVERFLOW];
-
-  unsigned int ntaddr = REG4_NAMETABLE_B;
-  uint16_t scrollx=FETCH16VRAM(get_hscroll_vram(line) + 2) & 0x3FF;
-  uint16_t *vsram = &VSRAM[1];
-  uint8_t *end = scr + screen_width;
-
-  //bool column_scrolling = BIT(gwenesis_vdp_regs[11], 2);
-  const unsigned int column_scrolling = gwenesis_vdp_regs[11] & 0x4;
-
-  // Invert horizontal scrolling (because it goes right, but we need to offset
-  // of the first screen pixel)
-  scrollx = -scrollx;
+  const unsigned int ntaddr = plane_a ? REG2_NAMETABLE_A : REG4_NAMETABLE_B;
+  const uint16_t *vsram = &VSRAM[plane_a ? 0 : 1];
+  const bool column_scrolling = (gwenesis_vdp_regs[11] & 0x4) != 0;
+  const int tile_mask = (1 << tile_shift) - 1;
+  const uint16_t scrollx = -(FETCH16VRAM(hscroll + (plane_a ? 0 : 2)) & 0x3FF);
   uint8_t col = (scrollx >> 3) & ntw_mask;
-  uint8_t patx = scrollx & 7;
+  pos -= scrollx & 7;
 
-  unsigned int numcell = 0;
-  scr -= patx;
-  while (scr < end) {
-    // Calculate vertical scrolling for the current line
-    uint16_t scrolly = *vsram + line;
-    uint8_t row = (scrolly >> 3) & nth_mask;
-    uint8_t paty = scrolly & 7;
-
-   // unsigned int nt = ntaddr + row * (2 * ntwidth);
-    unsigned int nt = ntaddr + row * ntwidth_x2;
-
-    draw_pattern_planeB(scr, FETCH16VRAM(nt + col * 2), paty);
-    col = (col + 1) & ntw_mask;
-    scr += 8;
-    numcell++;
-
-    // If per-column scrolling is active, increment VSRAM pointer
-    if (column_scrolling && (numcell & 1) == 0)
-      vsram += 2;
-    }
+  // A VSRAM entry covers the whole line or one pair of tiles.
+  while (pos < end) {
+    uint8_t *const span_end = column_scrolling && end - pos > 16 ? pos + 16 : end;
+    const uint16_t scrolly = *vsram + field_line;
+    const uint8_t row = (scrolly >> tile_shift) & nth_mask;
+    const uint8_t paty = scrolly & tile_mask;
+    const unsigned int nt = ntaddr + row * ntwidth_x2;
+    do {
+      const uint16_t name = FETCH16VRAM(nt + col * 2);
+      if (plane_a)
+        draw_pattern_planeA(pos, name, paty, tile_shift);
+      else
+        draw_pattern_planeB(pos, name, paty, tile_shift);
+      col = (col + 1) & ntw_mask;
+      pos += 8;
+    } while (pos < span_end);
+    vsram += 2;
+  }
 }
 /******************************************************************************
  *
@@ -614,13 +547,9 @@ void draw_line_b(int line)
  ******************************************************************************/
 //_attribute__((optimize("unroll-loops")))
 static inline __attribute__((always_inline))
-void draw_line_aw(int line) {
+void draw_line_aw(int line, unsigned int hscroll, int field_line, int tile_shift) {
 
   uint8_t *scr  = &render_buffer[PIX_OVERFLOW];
-
-  unsigned int ntaddr = REG2_NAMETABLE_A;
-  uint16_t scrollx=FETCH16VRAM(get_hscroll_vram(line) + 0) & 0x3FF;
-  uint16_t *vsram = &VSRAM[0];
 
   // Check if we are in the window region only
   // if it's the case, we cancel the plane A drawing
@@ -649,43 +578,12 @@ void draw_line_aw(int line) {
   }
 
   // First draw A plane
-  uint8_t *pos = scr + PlanA_first; // scr + screen_width;
-  uint8_t *end = scr + PlanA_last;  // scr + screen_width
-
-   //bool column_scrolling = BIT(gwenesis_vdp_regs[11], 2);
-  const unsigned int column_scrolling = gwenesis_vdp_regs[11] & 0x4;
-
-  // Invert horizontal scrolling (because it goes right, but we need to offset
-  // of the first screen pixel)
-  scrollx = -scrollx;
-  uint8_t col = (scrollx >> 3) & ntw_mask;
-  uint8_t patx = scrollx & 7;
-
-  unsigned int numcell = 0;
-  pos -= patx;
-  while (pos < end) {
-    // Calculate vertical scrolling for the current line
-    uint16_t scrolly = *vsram + line;
-    uint8_t row = (scrolly >> 3) & nth_mask;
-    uint8_t paty = scrolly & 7;
-
-   // unsigned int nt = ntaddr + row * (2 * ntwidth);
-    unsigned int nt = ntaddr + row * ntwidth_x2;
-
-    draw_pattern_planeA(pos, FETCH16VRAM(nt + col * 2), paty);
-
-    col = (col + 1) & ntw_mask;
-    pos += 8;
-    numcell++;
-
-    // If per-column scrolling is active, increment VSRAM pointer
-    if (column_scrolling && (numcell & 1) == 0)
-      vsram += 2;
-  }
+  uint8_t *end = scr + PlanA_last;
+  draw_plane(true, scr + PlanA_first, end, hscroll, field_line, tile_shift);
 
   // Second Draw Window Plane
   int row = line >> 3;
-  int paty = line & 7;
+  int paty = field_line & ((1 << tile_shift) - 1);
   //int wdwidth = (screen_width == 320 ? 64 : 32);
   //unsigned int nt = base_w + row * 2 * wdwidth + Window_first / 4;
 
@@ -694,7 +592,7 @@ void draw_line_aw(int line) {
   unsigned int nt = base_w + row * wdwidth_x2 + Window_first / 4;
 
   for (int i = Window_first / 8; i < Window_last / 8; ++i) {
-    draw_pattern_planeA(end, FETCH16VRAM(nt), paty);
+    draw_pattern_planeA(end, FETCH16VRAM(nt), paty, tile_shift);
     nt += 2;
     end += 8;
   }
@@ -725,32 +623,27 @@ void draw_sprites_over_planes(int line)
     const int SPRITE_TABLE_SIZE     = (screen_width == 320) ?  80 :  64;
     const int MAX_SPRITES_PER_LINE  = (screen_width == 320) ?  20 :  16;
     const int MAX_PIXELS_PER_LINE   = (screen_width == 320) ? 320 : 256;
+    const int tile_shift = vdp_double_height() ? 4 : 3;
+    const int sprite_line = vdp_field_line(line) + (16 << tile_shift);
 
     bool masking = false, one_sprite_nonzero = false; // overdraw = false;
     int sidx = 0, num_sprites = 0, num_pixels = 0;
     for (int i = 0; (i < SPRITE_TABLE_SIZE) && sidx < (SPRITE_TABLE_SIZE); ++i)
     {
-        uint8_t *table = start_table + sidx*8;
-        uint8_t *cache = SAT_CACHE + sidx*8;
-        //uint8_t *cache = start_table + sidx*8;
-        
-
+        const uint8_t *cache = SAT_CACHE + sidx * 8;
         int sy = ((cache[0] & 0x3) << 8) | cache[1];
-        int sx = ((table[6] & 0x3) << 8) | table[7];
-        uint16_t name = (table[4] << 8) | table[5];
-
-
         int sh = BITS(cache[2], 0, 2) + 1;
         int link = BITS(cache[3], 0, 7);
-
-        int isflipv = table[4] & 0x10;
-        int isfliph = table[4] & 0x8;
-
-        int sw = BITS(table[2], 2, 2) + 1;
-
-        sy -= 128;
-        if ((line >= sy) && (line < sy+sh*8))
+        const int offset_y = sprite_line - sy;
+        if (offset_y >= 0 && offset_y < (sh << tile_shift))
         {
+            const uint8_t *table = start_table + sidx * 8;
+            int sx = ((table[6] & 0x3) << 8) | table[7];
+            uint16_t name = (table[4] << 8) | table[5];
+            int isflipv = table[4] & 0x10;
+            int isfliph = table[4] & 0x8;
+            int sw = BITS(table[2], 2, 2) + 1;
+
             // Sprite masking: a sprite on column 0 masks
             // any lower-priority sprite, but with the following conditions
             //   * it only works from the second visible sprite on each line
@@ -767,21 +660,23 @@ void draw_sprites_over_planes(int line)
             else
                 one_sprite_nonzero = true;
 
-            int row = (line - sy) >> 3;
-            int paty = (line - sy) & 7;
+            int row = offset_y >> tile_shift;
+            int paty = offset_y & ((1 << tile_shift) - 1);
             if (isflipv)
                 row = sh - row - 1;
 
             sx -= 128;
             if ((sx > (-sw * 8)) && (sx < screen_width) && !masking) {
 
+              // Ignore bit 10 before adding tile offsets so a wrap cannot flip X.
+              if (tile_shift == 4) name &= ~0x0400;
               name += row;
 
               if (isfliph) {
                 name += sh * (sw - 1);
                 for (int p = 0; (p < sw) && (num_pixels < MAX_PIXELS_PER_LINE); p++) {
 
-                  draw_pattern_sprite_over_planes(scr + sx + p * 8, name, paty);
+                  draw_pattern_sprite_over_planes(scr + sx + p * 8, name, paty, tile_shift);
                   name -= sh;
                   num_pixels += 8;
 
@@ -789,7 +684,7 @@ void draw_sprites_over_planes(int line)
               } else {
                 for (int p = 0; (p < sw) && (num_pixels < MAX_PIXELS_PER_LINE); p++) {
 
-                  draw_pattern_sprite_over_planes(scr + sx + p * 8, name, paty);
+                  draw_pattern_sprite_over_planes(scr + sx + p * 8, name, paty, tile_shift);
                   name += sh;
                   num_pixels += 8;
 
@@ -833,29 +728,24 @@ void draw_sprites(int line)
   const int SPRITE_TABLE_SIZE = (screen_width == 320) ? 80 : 64;
   const int MAX_SPRITES_PER_LINE = (screen_width == 320) ? 20 : 16;
   const int MAX_PIXELS_PER_LINE = (screen_width == 320) ? 320 : 256;
+  const int tile_shift = vdp_double_height() ? 4 : 3;
+  const int sprite_line = vdp_field_line(line) + (16 << tile_shift);
 
   bool masking = false, one_sprite_nonzero = false; // overdraw = false;
   int sidx = 0, num_sprites = 0, num_pixels = 0;
   for (int i = 0; i < SPRITE_TABLE_SIZE && sidx < SPRITE_TABLE_SIZE; ++i) {
-    uint8_t *table = start_table + sidx * 8;
-    uint8_t *cache = start_table + sidx * 8;
+    const uint8_t *table = start_table + sidx * 8;
+    int sy = ((table[0] & 0x3) << 8) | table[1];
+    int sh = BITS(table[2], 0, 2) + 1;
+    int link = BITS(table[3], 0, 7);
+    const int offset_y = sprite_line - sy;
+    if (offset_y >= 0 && offset_y < (sh << tile_shift)) {
+      int sx = ((table[6] & 0x3) << 8) | table[7];
+      uint16_t name = (table[4] << 8) | table[5];
+      int isflipv = table[4] & 0x10;
+      int isfliph = table[4] & 0x8;
+      int sw = BITS(table[2], 2, 2) + 1;
 
-    //uint8_t *cache = SAT_CACHE + sidx * 8;
-
-    int sy = ((cache[0] & 0x3) << 8) | cache[1];
-    int sx = ((table[6] & 0x3) << 8) | table[7];
-    uint16_t name = (table[4] << 8) | table[5];
-
-    int sh = BITS(cache[2], 0, 2) + 1;
-    int link = BITS(cache[3], 0, 7);
-
-    int isflipv = table[4] & 0x10;
-    int isfliph = table[4] & 0x8;
-
-    int sw = BITS(table[2], 2, 2) + 1;
-
-    sy -= 128;
-    if (line >= sy && line < sy + sh * 8) {
       // Sprite masking: a sprite on column 0 masks
       // any lower-priority sprite, but with the following conditions
       //   * it only works from the second visible sprite on each line
@@ -870,28 +760,29 @@ void draw_sprites(int line)
       } else
         one_sprite_nonzero = true;
 
-      int row = (line - sy) >> 3;
-      int paty = (line - sy) & 7;
+      int row = offset_y >> tile_shift;
+      int paty = offset_y & ((1 << tile_shift) - 1);
       if (isflipv)
         row = sh - row - 1;
 
       sx -= 128;
       if (sx > -sw * 8 && sx < screen_width && !masking) {
 
+        if (tile_shift == 4) name &= ~0x0400;
         name += row;
 
         if (isfliph) {
           name += sh * (sw - 1);
           for (int p = 0; p < sw && num_pixels < MAX_PIXELS_PER_LINE; p++) {
 
-            draw_pattern_sprite(scr + sx + p * 8, name, paty);
+            draw_pattern_sprite(scr + sx + p * 8, name, paty, tile_shift);
             name -= sh;
             num_pixels += 8;
           }
         } else {
           for (int p = 0; p < sw && num_pixels < MAX_PIXELS_PER_LINE; p++) {
 
-            draw_pattern_sprite(scr + sx + p * 8, name, paty);
+            draw_pattern_sprite(scr + sx + p * 8, name, paty, tile_shift);
             name += sh;
             num_pixels += 8;
           }
@@ -1021,10 +912,6 @@ void gwenesis_vdp_render_line(int line)
   //unsigned int line = scan_line;
   //  if (line == 0) gwenesis_vdp_render_config();
 
-  // interlace mode not implemented
-  if (BITS(gwenesis_vdp_regs[12], 1, 2) != 0)
-    return;
-
   if (line >= (REG1_PAL ? 240 : 224))
     return;
 
@@ -1054,8 +941,11 @@ void gwenesis_vdp_render_line(int line)
   if (MODE_SHI)
     memset(ps, 0, 320);
 
-  draw_line_b(line);
-  draw_line_aw(line);
+  const unsigned int hscroll = get_hscroll_vram(line);
+  const int field_line = vdp_field_line(line);
+  const int tile_shift = vdp_double_height() ? 4 : 3;
+  draw_plane(false, pb, pb + screen_width, hscroll, field_line, tile_shift);
+  draw_line_aw(line, hscroll, field_line, tile_shift);
 
   if (MODE_SHI)
     draw_sprites(line);

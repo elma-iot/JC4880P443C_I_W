@@ -32,6 +32,7 @@ typedef struct {
 } sega_gwenesis_perf_stats_t;
 
 void sega_gwenesis_reset_perf_stats(void);
+void sega_gwenesis_log_video_state(void);
 void sega_gwenesis_get_perf_stats(sega_gwenesis_perf_stats_t *stats);
 void sega_gwenesis_set_perf_stats_enabled(bool enabled);
 

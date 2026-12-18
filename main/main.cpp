@@ -177,6 +177,10 @@ static RS485App *s_rs485App = nullptr;
 static LoRaMeshApp *s_loraMeshApp = nullptr;
 #endif
 
+#if CONFIG_JC4880_APP_SEGA_EMULATOR
+static SegaEmulator *s_segaApp = nullptr;
+#endif
+
 static AppSettings *s_settingsApp = nullptr;
 static bool s_crashReportUploadInFlight = false;
 static bool s_tapSoundEnabled = true;
@@ -1383,6 +1387,9 @@ static void print_serial_command_help(void)
     printf("[serial]   app.start <app name>\r\n");
     printf("[serial]   app.close\r\n");
     printf("[serial]   sd.status\r\n");
+#if CONFIG_JC4880_APP_SEGA_EMULATOR
+    printf("[serial]   sega.bench <game name filter> | sega.stop\r\n");
+#endif
     printf("[serial]   settings.gpio.build\r\n");
     printf("[serial]   display.status\r\n");
     printf("[serial]   display.rotate 0|90|180|270\r\n");
@@ -1477,6 +1484,18 @@ static void handle_serial_command(const std::string &raw_command)
         queue_serial_app_event("", true);
         return;
     }
+
+#if CONFIG_JC4880_APP_SEGA_EMULATOR
+    if (command.rfind("sega.bench ", 0) == 0 || command == "sega.stop") {
+        const bool stop = command == "sega.stop";
+        bsp_display_lock(0);
+        const bool ok = s_segaApp && (stop ? s_segaApp->stopBenchmark()
+                                          : s_segaApp->startBenchmark(trim_copy(command.substr(11)).c_str()));
+        bsp_display_unlock();
+        printf("[sega] benchmark %s\r\n", ok ? (stop ? "stopping" : "started") : "unavailable");
+        return;
+    }
+#endif
 
     if (command == "sd.status") {
         sdmmc_host_state_t state = {};
@@ -3084,7 +3103,7 @@ extern "C" void app_main(void)
 #endif
 
 #if CONFIG_JC4880_APP_SEGA_EMULATOR
-    install_app_or_delete(*phone, new SegaEmulator(), "sega emulator");
+    s_segaApp = install_app_or_delete(*phone, new SegaEmulator(), "sega emulator");
 #endif
 
 #if CONFIG_JC4880_APP_IMAGE_VIEWER

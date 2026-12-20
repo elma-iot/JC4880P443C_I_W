@@ -124,6 +124,19 @@ void RecorderApp::stopRecording()
     }
 }
 
+bool RecorderApp::isStorageBusy() const
+{
+    if (!_stateMutex) {
+        return false;
+    }
+    if (xSemaphoreTake(_stateMutex, 0) != pdTRUE) {
+        return true;
+    }
+    const bool busy = _recordTaskHandle || _playbackTaskHandle || _recordingActive || _playbackActive;
+    xSemaphoreGive(_stateMutex);
+    return busy;
+}
+
 bool RecorderApp::isRecordingOrStopping()
 {
     if (xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {

@@ -34,6 +34,7 @@ public:
     bool close(void);
     bool handleQuickAccessAction(int action_id) override;
     bool debugQueueBuildGpioControlScreen(void);
+    bool isFirmwareUpdateInProgress() const { return _firmwareUpdateInProgress; }
 
     bool init(void) override;
     bool pause(void) override;

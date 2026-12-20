@@ -230,6 +230,23 @@ esp_err_t bsp_spiffs_unmount(void);
 #define BSP_SD_MOUNT_POINT      CONFIG_BSP_SD_MOUNT_POINT
 extern sdmmc_card_t *bsp_sdcard;
 
+typedef struct {
+    sdmmc_cid_t cid;
+    uint32_t sectors;
+    uint32_t sector_size;
+    uint8_t profile;
+    bool mounted;
+} bsp_sdcard_target_t;
+
+// A nonzero sector count on failure means a responsive card returned
+// FR_NO_FILESYSTEM. Never infer this from ESP_FAIL alone.
+esp_err_t bsp_sdcard_probe(bsp_sdcard_target_t *target);
+bool bsp_sdcard_same_target(const bsp_sdcard_target_t *a, const bsp_sdcard_target_t *b);
+
+// Requires exclusive access and an explicitly confirmed probe snapshot.
+// Leaves the slot unmounted. No implicit format or write retries.
+esp_err_t bsp_sdcard_format(const bsp_sdcard_target_t *confirmed);
+
 /**
  * @brief Mount microSD card to virtual file system
  *

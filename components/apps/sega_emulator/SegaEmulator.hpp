@@ -82,6 +82,7 @@ public:
     bool cleanResource() override;
     bool startBenchmark(const char *filter);
     bool stopBenchmark();
+    bool isStorageBusy() const { return _indexing.load() || _running.load(); }
 
 private:
     enum class EmulatorCore {

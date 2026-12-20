@@ -56,6 +56,8 @@ The C6 uses ESP-Hosted 2.12.3. Use the [C6 instructions](docs/hardware.md#esp32-
 
 The launcher works without a card. For media, use a FAT32 microSD card. Put tracks under `/music` and JPEG or PNG files directly in `/image` or `/imagefolder`. Recordings go to `/record`, RS-485 exports to `/rs485`, and the web server uses `/web`. Put your own compatible ROMs in `/sega_games`. Save states use `/saved_games`. Local P4 updates are read from `/firmware`. Power down before removing a mounted card.
 
+An unrecognized microSD card prompts you at startup or after insertion. You can also open **Settings → Hardware → SD Card Storage → Format SD Card**. [Check the formatting precautions](docs/hardware.md#microsd-card) before confirming.
+
 ## Build from source
 
 Use **ESP-IDF 5.5.4** and Python 3.11 with Pillow. The checked-in `sdkconfig` selects ESP32-P4 revision 1.x. Audio codec 2.5.0 is pinned because 2.6 and later require P4 revision 3.0 or newer.

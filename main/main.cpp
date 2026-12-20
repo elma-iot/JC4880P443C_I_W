@@ -1,7 +1,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -39,7 +38,7 @@
 #include "device_security.hpp"
 #endif
 
-#include "sdmmc_cmd.h"
+#include "sdcard.hpp"
 #include "driver/sdmmc_host.h"
 
 #include "esp_brookesia.hpp"
@@ -59,8 +58,6 @@
 #include "web_server/WebServerService.hpp"
  
 static const char *TAG = "main";
-static constexpr int64_t kSdcardMountRetryUs = 2000000;
-static constexpr int64_t kSdcardHealthIntervalUs = 1000000;
 static constexpr uint32_t kSerialCommandTaskStack = 10240;
 static constexpr uint32_t kCrashReportUploadTaskStack = 6144;
 static constexpr const char *kNvsStorageNamespace = "storage";
@@ -159,11 +156,6 @@ struct DisplayRotationBootState {
     bool preview_active = false;
     bool reverted_unconfirmed_preview = false;
 };
-
-static SemaphoreHandle_t s_sdcardMutex = nullptr;
-static bool s_sdcardMounted = false;
-static int64_t s_nextSdcardCheckUs = 0;
-static uint8_t s_sdcardStatusFailures = 0;
 
 #if CONFIG_JC4880_APP_INTERNET_RADIO
 static InternetRadio *s_internetRadioApp = nullptr;
@@ -1177,15 +1169,6 @@ static void start_crash_report_upload(TickType_t delay, bool notify_user)
     }
 }
 
-static void set_sdcard_probe_log_levels(esp_log_level_t sdmmc_periph_level,
-                                        esp_log_level_t sdmmc_common_level,
-                                        esp_log_level_t vfs_fat_sdmmc_level)
-{
-    esp_log_level_set("sdmmc_periph", sdmmc_periph_level);
-    esp_log_level_set("sdmmc_common", sdmmc_common_level);
-    esp_log_level_set("vfs_fat_sdmmc", vfs_fat_sdmmc_level);
-}
-
 static BaseType_t create_background_task_prefer_psram(TaskFunction_t task,
                                                       const char *name,
                                                       const uint32_t stack_depth,
@@ -1555,15 +1538,14 @@ static void handle_serial_command(const std::string &raw_command)
     }
 #endif
     if (command == "sd.status") {
+        std::lock_guard<std::mutex> lock(sdcardSlotMutex);
         sdmmc_host_state_t state = {};
-        xSemaphoreTake(s_sdcardMutex, portMAX_DELAY);
         sdmmc_host_get_state(&state);
         printf("[sd] mounted=%s slots=%d sd_width=%u c6_width=%u uptime_ms=%lld\r\n",
-               s_sdcardMounted ? "yes" : "no", state.num_of_init_slots,
+               bsp_sdcard ? "yes" : "no", state.num_of_init_slots,
                static_cast<unsigned>(sdmmc_host_get_slot_width(SDMMC_HOST_SLOT_0)),
                static_cast<unsigned>(sdmmc_host_get_slot_width(SDMMC_HOST_SLOT_1)),
                static_cast<long long>(esp_timer_get_time() / 1000));
-        xSemaphoreGive(s_sdcardMutex);
         return;
     }
 
@@ -2694,61 +2676,36 @@ static void uninstall_app_and_delete(ESP_Brookesia_Phone &phone, T *&app, const 
     app = nullptr;
 }
 
-static bool probe_sdcard_health(void)
+static bool sdcard_storage_busy()
 {
-    return (bsp_sdcard != nullptr) && (sdmmc_get_status(bsp_sdcard) == ESP_OK);
-}
-
-extern "C" bool app_storage_is_sdcard_mounted(void)
-{
-    if (s_sdcardMutex == nullptr) {
-        return false;
+    if (s_settingsApp && s_settingsApp->isFirmwareUpdateInProgress()) {
+        return true;
     }
-    // Status panels and in-progress recordings must never trigger SD traffic
-    // or tear down another app's filesystem.
-    xSemaphoreTake(s_sdcardMutex, portMAX_DELAY);
-    const bool mounted = s_sdcardMounted;
-    xSemaphoreGive(s_sdcardMutex);
-    return mounted;
-}
-
-extern "C" bool app_storage_ensure_sdcard_available(void)
-{
-    if (s_sdcardMutex == nullptr) {
-        return false;
+#if CONFIG_JC4880_APP_SEGA_EMULATOR
+    if (s_segaApp && s_segaApp->isStorageBusy()) {
+        return true;
     }
-
-    xSemaphoreTake(s_sdcardMutex, portMAX_DELAY);
-    if (esp_timer_get_time() >= s_nextSdcardCheckUs) {
-        if (s_sdcardMounted) {
-            // A busy card can miss a status command. Require three independent
-            // failures before treating it as removed, even with several apps polling.
-            if (probe_sdcard_health()) {
-                s_sdcardStatusFailures = 0;
-            } else if (++s_sdcardStatusFailures >= 3) {
-                const esp_err_t ret = bsp_sdcard_unmount();
-                if (ret != ESP_OK) {
-                    ESP_LOGW(TAG, "SD card unmount after removal failed: %s", esp_err_to_name(ret));
-                }
-                s_sdcardMounted = false;
-            }
-        } else {
-            set_sdcard_probe_log_levels(ESP_LOG_NONE, ESP_LOG_ERROR, ESP_LOG_ERROR);
-            const esp_err_t mount_ret = bsp_sdcard_mount();
-            set_sdcard_probe_log_levels(ESP_LOG_INFO, ESP_LOG_ERROR, ESP_LOG_ERROR);
-            s_sdcardMounted = (mount_ret == ESP_OK);
-            s_sdcardStatusFailures = 0;
-            if (mount_ret != ESP_OK) {
-                ESP_LOGW(TAG, "SD card unavailable: %s", esp_err_to_name(mount_ret));
-            }
-        }
-        s_nextSdcardCheckUs = esp_timer_get_time() +
-                              (s_sdcardMounted ? kSdcardHealthIntervalUs : kSdcardMountRetryUs);
+#endif
+#if CONFIG_JC4880_APP_WEB_SERVER
+    if (WebServerService::instance().isRunning()) {
+        return true;
     }
-
-    const bool mounted = s_sdcardMounted && s_sdcardStatusFailures == 0;
-    xSemaphoreGive(s_sdcardMutex);
-    return mounted;
+#endif
+#if CONFIG_JC4880_APP_MUSIC_PLAYER
+    if (_music_player_ui_has_active_session() ||
+        music_library_download_get_state() == MUSIC_LIBRARY_DOWNLOAD_STATE_RUNNING ||
+        music_library_get_index_state() == MUSIC_LIBRARY_INDEX_STATE_RUNNING ||
+        music_library_browser_add_get_state() == MUSIC_LIBRARY_BROWSER_ADD_STATE_RUNNING ||
+        music_library_browser_refresh_get_state() == MUSIC_LIBRARY_BROWSER_REFRESH_STATE_RUNNING) {
+        return true;
+    }
+#endif
+#if CONFIG_JC4880_APP_RECORDER
+    if (s_recorderApp && s_recorderApp->isStorageBusy()) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 static bool load_nvs_string(const char *key, std::string &value)
@@ -3089,9 +3046,6 @@ extern "C" void app_main(void)
              "Startup display orientation preference=%ld; applying live rotation after display init",
              static_cast<long>(saved_display_orientation));
 
-    s_sdcardMutex = xSemaphoreCreateMutex();
-    ESP_ERROR_CHECK(s_sdcardMutex != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
-
     ESP_ERROR_CHECK(bsp_spiffs_mount());
     ESP_LOGI(TAG, "SPIFFS mount successfully");
     capture_panic_report_if_present();
@@ -3251,4 +3205,5 @@ extern "C" void app_main(void)
 
     schedule_previous_reset_notice_popup();
     schedule_ota_validation_if_needed();
+    start_sdcard_monitor(sdcard_storage_busy);
 }

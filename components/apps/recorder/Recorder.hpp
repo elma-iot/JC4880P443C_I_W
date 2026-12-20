@@ -29,6 +29,7 @@ public:
     std::vector<ESP_Brookesia_PhoneQuickAccessActionData_t> getQuickAccessActions() const override;
     ESP_Brookesia_PhoneQuickAccessDetailData_t getQuickAccessDetail() const override;
     bool handleQuickAccessAction(int action_id) override;
+    bool isStorageBusy() const;
 
     bool debugStartRecording();
     bool debugStopRecording();

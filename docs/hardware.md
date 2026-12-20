@@ -11,6 +11,16 @@ The board uses a 480 × 800 MIPI-DSI panel with software rotation. See the [boar
 
 The [3D folder](../3D/) includes the available V1, V2 and V3 printable parts, renders, joystick parts and reference models. Some later CAD revisions and module models in the original repository could only be retrieved as Git LFS pointers. Those placeholders are omitted here. All included files can be cloned with regular Git.
 
+## microSD card
+
+The launcher checks the slot at startup and every few seconds. A readable FAT card mounts automatically. If the board can read the card but finds no supported FAT filesystem twice, it offers to format the card. A damaged card or one formatted as exFAT can also trigger this prompt.
+
+**Choose Cancel if you need files from the card.** Formatting replaces the partition table and erases access to all files. Cancel dismisses the offer for this insertion. A missing card or a read error does not authorize formatting.
+
+To format a card later, including one that already mounts, open **Settings → Hardware → SD Card Storage → Format SD Card**. If Settings is PIN protected, unlock it to format the card there. Stop recording, playback, games and the web server and wait for indexing, downloads and firmware updates to finish.
+
+Check the capacity, choose **Format...**, then **Erase and format**. The device checks the card identity and filesystem again before writing. Keep the card inserted and the power on until the result appears. A successful format creates one FAT partition (FAT32 on a 32 GB card) and remounts the card. This is a quick format and does not securely overwrite old data.
+
 ## Camera
 
 The camera-equipped board uses an OV02C10 on a dedicated MIPI CSI lane. It shares the touch controller’s I²C bus on SDA 7 and SCL 8. Opening **Camera** checks address `0x36` and sensor ID `0x5602` before configuring the sensor. A board without this module can still run the same firmware. Close Camera with **×** or tap retry if detection fails.

@@ -226,8 +226,22 @@ void AppSettings::ensureHardwareScreen(void)
                    create_monitor_card(hardwarePanel, "CPU Temperature", "On-die sensor reading over the last hour", &_hardwareCpuTempValueLabel,
                                        &_hardwareCpuTempDetailLabel, &_hardwareCpuTempBar),
                    _hardwareCpuTempDetailLabel);
-    create_monitor_card(hardwarePanel, "SD Card Storage", "Used versus total mounted capacity", &_hardwareSdValueLabel,
-                        &_hardwareSdDetailLabel, &_hardwareSdBar);
+    lv_obj_t *sdCard = create_monitor_card(hardwarePanel, "SD Card Storage", "Used space and total capacity",
+                                          &_hardwareSdValueLabel, &_hardwareSdDetailLabel, &_hardwareSdBar);
+    lv_obj_t *formatButton = lv_btn_create(sdCard);
+    lv_obj_set_size(formatButton, lv_pct(100), 50);
+    lv_obj_align_to(formatButton, _hardwareSdDetailLabel, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 12);
+    lv_obj_set_style_radius(formatButton, 16, 0);
+    lv_obj_set_style_border_width(formatButton, 0, 0);
+    lv_obj_set_style_bg_color(formatButton, lv_color_hex(0xDC2626), 0);
+    lv_obj_set_style_bg_opa(formatButton, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(formatButton, lv_color_hex(0xB91C1C), LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_add_event_cb(formatButton, [](lv_event_t *) { app_storage_request_sdcard_format(); }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *formatLabel = lv_label_create(formatButton);
+    lv_label_set_text(formatLabel, "Format SD Card");
+    lv_obj_set_style_text_color(formatLabel, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_center(formatLabel);
+
     setupTrendCard(HARDWARE_TREND_WIFI,
                    create_monitor_card(hardwarePanel, "Wi-Fi Signal", "Current station RSSI and last-hour history", &_hardwareWifiValueLabel,
                                        &_hardwareWifiDetailLabel, &_hardwareWifiBar),
@@ -497,6 +511,7 @@ void AppSettings::refreshHardwareMonitorUi(void)
     uint64_t sd_total = 0;
     uint64_t sd_used = 0;
     const bool sd_mounted = app_storage_is_sdcard_mounted();
+    const bool sd_needs_format = !sd_mounted && app_storage_sdcard_needs_format();
     bool sd_capacity_ready = false;
     uint64_t sd_total_bytes = 0;
     uint64_t sd_free_bytes = 0;
@@ -513,6 +528,8 @@ void AppSettings::refreshHardwareMonitorUi(void)
             lv_label_set_text(_hardwareSdValueLabel, text.c_str());
         } else if (sd_mounted) {
             lv_label_set_text(_hardwareSdValueLabel, "Mounted");
+        } else if (sd_needs_format) {
+            lv_label_set_text(_hardwareSdValueLabel, "Unreadable");
         } else {
             lv_label_set_text(_hardwareSdValueLabel, "Not mounted");
         }
@@ -522,9 +539,11 @@ void AppSettings::refreshHardwareMonitorUi(void)
             const string detail = formatStorageAmount(sd_used) + " / " + formatStorageAmount(sd_total) + " occupied";
             lv_label_set_text(_hardwareSdDetailLabel, detail.c_str());
         } else if (sd_mounted) {
-            lv_label_set_text(_hardwareSdDetailLabel, "SD card is mounted, but capacity information is temporarily unavailable.");
+            lv_label_set_text(_hardwareSdDetailLabel, "Capacity is temporarily unavailable.");
+        } else if (sd_needs_format) {
+            lv_label_set_text(_hardwareSdDetailLabel, "No supported FAT filesystem detected.");
         } else {
-            lv_label_set_text(_hardwareSdDetailLabel, "Insert or remount the SD card to monitor storage usage.");
+            lv_label_set_text(_hardwareSdDetailLabel, "Insert or remount a card to view usage.");
         }
     }
     setMonitorBar(_hardwareSdBar, sd_capacity_ready ? calculatePercent(sd_used, sd_total) : 0,

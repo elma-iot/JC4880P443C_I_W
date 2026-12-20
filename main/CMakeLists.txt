@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS main.cpp elma_boot.cpp
+    SRCS main.cpp elma_boot.cpp sdcard.cpp
     EMBED_FILES elma_boot.bin
     INCLUDE_DIRS . )
 
@@ -46,4 +46,4 @@ file(MAKE_DIRECTORY ${PROJECT_SPIFFS_DIR})
 spiffs_create_partition_image(storage ${PROJECT_SPIFFS_DIR} FLASH_IN_PROJECT)
 # Keep space in each OTA slot for updates. Preserve the performance profile
 # for display rendering, codecs, emulation and other latency-sensitive paths.
-set_source_files_properties(main.cpp PROPERTIES COMPILE_OPTIONS "-Os")
+set_source_files_properties(main.cpp sdcard.cpp PROPERTIES COMPILE_OPTIONS "-Os")

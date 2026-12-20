@@ -5,6 +5,7 @@
  */
 
 #include "sdkconfig.h"
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -18,6 +19,9 @@
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_ldo_regulator.h"
 #include "esp_vfs_fat.h"
+#include "diskio_impl.h"
+#include "diskio_sdmmc.h"
+#include "sdmmc_cmd.h"
 #include "usb/usb_host.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
 
@@ -215,18 +219,134 @@ static esp_err_t sdcard_release_slot(int slot)
     return sdmmc_host_deinit_slot(slot);
 }
 
-static esp_err_t bsp_sdcard_mount_with_profile(const esp_vfs_fat_sdmmc_mount_config_t *mount_config,
-                                               const char *profile_name,
-                                               int width,
-                                               int max_freq_khz,
-                                               bool use_ldo)
+static const struct {
+    int width;
+    int max_freq_khz;
+    bool use_ldo;
+} s_profiles[] = {
+    {4, SDMMC_FREQ_DEFAULT, true},
+    {4, SDMMC_FREQ_DEFAULT, false},
+    {1, 10000, false},
+};
+static uint8_t s_mounted_profile;
+
+static bsp_sdcard_target_t sdcard_target(const sdmmc_card_t *card, uint8_t profile, bool mounted)
+{
+    return (bsp_sdcard_target_t) {
+        .cid = card->cid, .sectors = card->csd.capacity, .sector_size = card->csd.sector_size,
+        .profile = profile, .mounted = mounted,
+    };
+}
+
+bool bsp_sdcard_same_target(const bsp_sdcard_target_t *a, const bsp_sdcard_target_t *b)
+{
+    return a->sectors && a->sectors == b->sectors && a->sector_size == b->sector_size &&
+           a->mounted == b->mounted && memcmp(&a->cid, &b->cid, sizeof(a->cid)) == 0;
+}
+
+// FatFS can skip an unreadable MBR partition and report FR_NO_FILESYSTEM
+// after checking later empty entries. Remember *any* failed sector read.
+// The storage task owns this private drive and never exposes it to the VFS.
+static sdmmc_card_t *s_probe_card;
+static bool s_probe_failed;
+
+static DSTATUS probe_status(BYTE drive)
+{
+    if (sdmmc_get_status(s_probe_card) != ESP_OK) {
+        s_probe_failed = true;
+    }
+    return s_probe_failed ? STA_NOINIT : 0;
+}
+
+static DRESULT probe_read(BYTE drive, BYTE *data, DWORD sector, UINT count)
+{
+    if (sdmmc_read_sectors(s_probe_card, data, sector, count) != ESP_OK) {
+        s_probe_failed = true;
+    }
+    return s_probe_failed ? RES_ERROR : RES_OK;
+}
+
+static DRESULT probe_write(BYTE drive, const BYTE *data, DWORD sector, UINT count)
+{
+    return RES_WRPRT;
+}
+
+static DRESULT probe_ioctl(BYTE drive, BYTE cmd, void *data)
+{
+    if (cmd != GET_SECTOR_SIZE) {
+        return RES_PARERR;
+    }
+    *(WORD *)data = s_probe_card->csd.sector_size;
+    return RES_OK;
+}
+
+// IDF's normal mount reduces all FatFS errors to ESP_FAIL. Use a private,
+// short-lived FatFS drive to distinguish FR_NO_FILESYSTEM from an I/O fault.
+// Only a separate, confirmed request can write, in this same card session.
+static esp_err_t sdcard_check_filesystem(sdmmc_card_t *card, uint8_t profile,
+                                         bsp_sdcard_target_t *detected,
+                                         const bsp_sdcard_target_t *confirmed)
+{
+    if (!card->csd.capacity || card->csd.sector_size != 512 || card->is_mmc || card->is_sdio) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    BYTE pdrv;
+    esp_err_t ret = ff_diskio_get_drive(&pdrv);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    const char drive[] = {(char)('0' + pdrv), ':', 0};
+    FATFS *fs = calloc(1, sizeof(*fs));
+    if (!fs) {
+        return ESP_ERR_NO_MEM;
+    }
+    static const ff_diskio_impl_t read_only = {
+        .init = probe_status, .status = probe_status, .read = probe_read,
+        .write = probe_write, .ioctl = probe_ioctl,
+    };
+    s_probe_card = card;
+    s_probe_failed = false;
+    ff_diskio_register(pdrv, &read_only);
+    FRESULT result = f_mount(fs, drive, 1);
+    f_mount(NULL, drive, 0);
+    s_probe_card = NULL;
+    free(fs);
+    ret = ESP_FAIL;
+    if (!s_probe_failed && (result == FR_NO_FILESYSTEM || result == FR_OK) && sdmmc_get_status(card) == ESP_OK) {
+        bsp_sdcard_target_t current = sdcard_target(card, profile, result == FR_OK);
+        if (!confirmed) {
+            if (result == FR_NO_FILESYSTEM) {
+                *detected = current;
+            }
+        } else if (!bsp_sdcard_same_target(&current, confirmed)) {
+            ret = ESP_ERR_INVALID_STATE;
+        } else {
+            // Whole-card quick format. Let FatFS choose a cluster size and
+            // create the partition table. Keep two copies of the FAT.
+            const MKFS_PARM options = {.fmt = FM_FAT | FM_FAT32, .n_fat = 2};
+            void *work = malloc(4096);
+            if (work) {
+                ff_diskio_register_sdmmc(pdrv, card);
+                ret = f_mkfs(drive, &options, work, 4096) == FR_OK ? ESP_OK : ESP_FAIL;
+                free(work);
+            } else {
+                ret = ESP_ERR_NO_MEM;
+            }
+        }
+    }
+    ff_diskio_unregister(pdrv);
+    return ret;
+}
+
+static esp_err_t sdcard_try_profile(uint8_t profile, bsp_sdcard_target_t *detected,
+                                     const bsp_sdcard_target_t *confirmed)
 {
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = SDMMC_HOST_SLOT_0;
     host.deinit_p = sdcard_release_slot;
-    host.max_freq_khz = max_freq_khz;
+    host.max_freq_khz = s_profiles[profile].max_freq_khz;
 
-    if (use_ldo) {
+    if (s_profiles[profile].use_ldo) {
         sd_pwr_ctrl_ldo_config_t ldo_config = {
             .ldo_chan_id = 4,
         };
@@ -244,79 +364,81 @@ static esp_err_t bsp_sdcard_mount_with_profile(const esp_vfs_fat_sdmmc_mount_con
     sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
     slot_config.cd = SDMMC_SLOT_NO_CD;
     slot_config.wp = SDMMC_SLOT_NO_WP;
-    slot_config.width = width;
+    slot_config.width = s_profiles[profile].width;
     slot_config.flags = SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
 
-    ESP_LOGI(TAG, "Trying SD mount profile '%s' (width=%d freq=%dkHz ldo=%s)",
-             profile_name,
-             width,
-             max_freq_khz,
-             use_ldo ? "on" : "off");
-
-    esp_err_t ret = esp_vfs_fat_sdmmc_mount(BSP_SD_MOUNT_POINT, &host, &slot_config, mount_config, &bsp_sdcard);
-    if (ret != ESP_OK) {
-        bsp_sdcard = NULL;
-        s_sdcard_mounted = false;
-        if (use_ldo && (s_sd_pwr_ctrl_handle != NULL)) {
-            esp_err_t ldo_ret = sd_pwr_ctrl_del_on_chip_ldo(s_sd_pwr_ctrl_handle);
-            if (ldo_ret != ESP_OK) {
-                ESP_LOGW(TAG,
-                         "Failed to release on-chip SD LDO after '%s': %s",
-                         profile_name,
-                         esp_err_to_name(ldo_ret));
-            }
-            s_sd_pwr_ctrl_handle = NULL;
+    esp_err_t ret = ESP_FAIL;
+    if (!confirmed) {
+        const esp_vfs_fat_sdmmc_mount_config_t config = {
+            .format_if_mount_failed = false,
+            .max_files = 5,
+        };
+        ret = esp_vfs_fat_sdmmc_mount(BSP_SD_MOUNT_POINT, &host, &slot_config, &config, &bsp_sdcard);
+        if (ret == ESP_OK) {
+            s_sdcard_mounted = true;
+            s_mounted_profile = profile;
+            *detected = sdcard_target(bsp_sdcard, profile, true);
+            return ESP_OK;
         }
-        // esp_vfs_fat_sdmmc_mount already released slot 0 on failure.
-        ESP_LOGW(TAG, "SD mount profile '%s' failed: %s", profile_name, esp_err_to_name(ret));
-        return ret;
+        bsp_sdcard = NULL; // IDF already released slot 0 on failure.
     }
-
-    s_sdcard_mounted = true;
-    return ESP_OK;
+    if (confirmed || ret == ESP_FAIL) {
+        ret = host.init();
+        if (ret == ESP_OK) {
+            ret = sdmmc_host_init_slot(host.slot, &slot_config);
+            if (ret == ESP_OK) {
+                sdmmc_card_t card = {0};
+                ret = sdmmc_card_init(&host, &card);
+                if (ret == ESP_OK) {
+                    ret = sdcard_check_filesystem(&card, profile, detected, confirmed);
+                }
+            }
+            sdcard_release_slot(host.slot);
+        }
+    }
+    if (s_sd_pwr_ctrl_handle != NULL) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(sd_pwr_ctrl_del_on_chip_ldo(s_sd_pwr_ctrl_handle));
+        s_sd_pwr_ctrl_handle = NULL;
+    }
+    return ret;
 }
 
-esp_err_t bsp_sdcard_mount(void)
+esp_err_t bsp_sdcard_probe(bsp_sdcard_target_t *target)
 {
+    *target = (bsp_sdcard_target_t){0};
     if (s_sdcard_mounted && (bsp_sdcard != NULL)) {
+        *target = sdcard_target(bsp_sdcard, s_mounted_profile, true);
         return ESP_OK;
     }
-
-    const esp_vfs_fat_sdmmc_mount_config_t mount_config = {
-#ifdef CONFIG_BSP_SD_FORMAT_ON_MOUNT_FAIL
-        .format_if_mount_failed = true,
-#else
-        .format_if_mount_failed = false,
-#endif
-        .max_files = 5,
-        .allocation_unit_size = 64 * 1024
-    };
-
-    const struct {
-        const char *name;
-        int width;
-        int max_freq_khz;
-        bool use_ldo;
-    } profiles[] = {
-        {"4bit-20mhz-ldo", 4, SDMMC_FREQ_DEFAULT, true},
-        {"4bit-20mhz", 4, SDMMC_FREQ_DEFAULT, false},
-        {"1bit-10mhz", 1, 10000, false},
-    };
-
     esp_err_t last_error = ESP_FAIL;
-    for (size_t index = 0; index < (sizeof(profiles) / sizeof(profiles[0])); ++index) {
-        last_error = bsp_sdcard_mount_with_profile(&mount_config,
-                                                   profiles[index].name,
-                                                   profiles[index].width,
-                                                   profiles[index].max_freq_khz,
-                                                   profiles[index].use_ldo);
-        if (last_error == ESP_OK) {
-            return ESP_OK;
+    for (size_t index = 0; index < sizeof(s_profiles) / sizeof(s_profiles[0]); ++index) {
+        last_error = sdcard_try_profile(index, target, NULL);
+        if (last_error == ESP_OK || target->sectors) {
+            break;
         }
         vTaskDelay(pdMS_TO_TICKS(30));
     }
 
     return last_error;
+}
+
+esp_err_t bsp_sdcard_mount(void)
+{
+    bsp_sdcard_target_t unused;
+    return bsp_sdcard_probe(&unused);
+}
+
+esp_err_t bsp_sdcard_format(const bsp_sdcard_target_t *confirmed)
+{
+    if (!confirmed || !confirmed->sectors || confirmed->profile >= sizeof(s_profiles) / sizeof(s_profiles[0]) ||
+        confirmed->mounted != s_sdcard_mounted) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = bsp_sdcard_unmount();
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    return sdcard_try_profile(confirmed->profile, NULL, confirmed);
 }
 
 esp_err_t bsp_sdcard_unmount(void)

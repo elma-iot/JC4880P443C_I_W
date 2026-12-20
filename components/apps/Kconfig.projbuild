@@ -107,6 +107,14 @@ menu "JC4880 Modular Configuration"
             bool "SEGA emulator"
             default y
 
+        config JC4880_APP_CAMERA
+            bool "Camera (OV02C10 MIPI CSI)"
+            depends on SOC_MIPI_CSI_SUPPORTED && SOC_ISP_SUPPORTED && SPIRAM
+            default y
+            help
+                Live preview and JPEG photos to microSD. The sensor is
+                probed on the shared board I2C bus only when Camera opens.
+
         config JC4880_APP_IMAGE_VIEWER
             bool "Image viewer"
             default y
@@ -164,8 +172,8 @@ endmenu
 menu "Video Configuration"
 
     config EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
-        bool "Enable MIPI CSI Camera Sensor"
-        default y
+        bool "Enable legacy MIPI CSI example"
+        default n
         depends on SOC_MIPI_CSI_SUPPORTED
 
     if EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR

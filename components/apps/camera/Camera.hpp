@@ -1,56 +1,63 @@
-/*
- * SPDX-FileCopyrightText: 2023 Espressif Systems (Shanghai) CO LTD
- *
- * SPDX-License-Identifier: Apache-2.0
- */
 #pragma once
 
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
-#include "lvgl.h"
+#include <atomic>
 #include "esp_brookesia.hpp"
-#include "app_video.h"
-#include "esp_video_init.h"
+#include "lvgl.h"
 
-class Camera: public ESP_Brookesia_PhoneApp {
+class Camera final : public ESP_Brookesia_PhoneApp {
 public:
-    Camera(uint16_t hor_res, uint16_t ver_res);
-    ~Camera();
-
-    bool run(void);
-    bool pause(void);
-    bool resume(void);
-    bool back(void);
-    bool close(void);
-
-    bool init(void) override;
-
-    int get_camera_ctlr_handle(void);
+    Camera();
+    ~Camera() override;
+    bool run() override;
+    bool pause() override;
+    bool resume() override;
+    bool back() override;
+    bool close() override;
+    void diagnostic(const char *command);
 
 private:
-    static void taskCameraInit(Camera *app);
-    static void onScreenCameraShotBtnClick(lv_event_t *e);
-    static void onScreenCameraShotAlbumClick(lv_event_t *e);
-    static void camera_dectect_task(Camera *app);
+    enum class State { Starting, Live, Absent, Error };
+    enum class Shot { None, Save, Check };
+    enum class Result { None, Saved, NoCard, Failed, Checked };
 
-    enum {
-        SCREEN_CAMERA_SHOT,
-        SCREEN_CAMERA_PHOTO,
-        SCREEN_CAMERA_AI,
-    } _screen_index;
-    uint16_t _hor_res;
-    uint16_t _ver_res;
-    uint16_t _img_album_dsc_size;
-    uint32_t _img_album_buf_bytes;
-    uint8_t *_img_album_buffer;
-    SemaphoreHandle_t _camera_init_sem;
-    int _camera_ctlr_handle;
-    lv_img_dsc_t _img_refresh_dsc;
-    lv_img_dsc_t _img_album_dsc;
-    lv_img_dsc_t _img_photo_dsc;
-    lv_obj_t *_img_album;
-    TaskHandle_t _detect_task_handle;
-    uint8_t *_cam_buffer[EXAMPLE_CAM_BUF_NUM];
-    size_t _cam_buffer_size[EXAMPLE_CAM_BUF_NUM];
+    void start();
+    void stop();
+    void capture();
+    void tick();
+    void rotate();
+    bool request(Shot shot);
+    void showStatus(const char *text, uint32_t duration = 0);
+    static void onButton(lv_event_t *event);
+
+    lv_obj_t *root = nullptr;
+    lv_obj_t *canvas = nullptr;
+    lv_obj_t *status = nullptr;
+    lv_obj_t *shutter = nullptr;
+    lv_obj_t *rotateButton = nullptr;
+    lv_obj_t *shutterIcon = nullptr;
+    lv_timer_t *timer = nullptr;
+    int viewWidth = 0;
+    int viewHeight = 0;
+    int viewLeft = 0;
+    int viewTop = 0;
+    uint32_t clearAt = 0;
+    State displayed = State::Error;
+    unsigned presented = 0;
+    int visibleAngle = -1;
+
+    // The worker owns the back buffer until ready is set. Only LVGL
+    // swaps buffers and releases the previous front for the next frame.
+    uint16_t *front = nullptr;
+    uint16_t *backBuffer = nullptr;
+    size_t previewBytes = 0;
+    int frameWidth = 0;
+    int frameHeight = 0;
+    int frameAngle = 0;
+    char filename[20] = {};
+    std::atomic<bool> running{false}, stopping{false}, ready{false};
+    std::atomic<int> angle{0};
+    std::atomic<unsigned> captured{0}, changed{0};
+    std::atomic<State> state{State::Starting};
+    std::atomic<Shot> pending{Shot::None};
+    std::atomic<Result> result{Result::None};
 };
-

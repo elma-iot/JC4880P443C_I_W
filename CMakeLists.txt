@@ -34,4 +34,4 @@ add_compile_options(
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-deprecated-enum-enum-conversion")
 
-project(ELMA_IoT_JC4880P443C_I_W VERSION 1.5.4)
+project(ELMA_IoT_JC4880P443C_I_W VERSION 1.5.5)

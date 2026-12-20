@@ -11,7 +11,25 @@ The board uses a 480 × 800 MIPI-DSI panel with software rotation. See the [boar
 
 The [3D folder](../3D/) includes the available V1, V2 and V3 printable parts, renders, joystick parts and reference models. Some later CAD revisions and module models in the original repository could only be retrieved as Git LFS pointers. Those placeholders are omitted here. All included files can be cloned with regular Git.
 
+## Camera
+
+The camera-equipped board uses an OV02C10 on a dedicated MIPI CSI lane. It shares the touch controller’s I²C bus on SDA 7 and SCL 8. Opening **Camera** checks address `0x36` and sensor ID `0x5602` before configuring the sensor. A board without this module can still run the same firmware. Close Camera with **×** or tap retry if detection fails.
+
+- Use the circular arrow to turn the live preview in 90° steps. Photos follow the preview orientation.
+- Tap the white shutter to save a 1280 × 720 or 720 × 1280 JPEG in `/image` on a FAT32 microSD card. Wait for the saved filename, then open **Image** to view the photo.
+- Preview works without a card. Leaving Camera stops the sensor and releases its capture buffers. The app never streams images over USB or Wi-Fi.
+
+The full and media profiles enable `CONFIG_JC4880_APP_CAMERA`. To check a camera board over USB, return to the unlocked launcher, close any serial monitor and run the following command with the P4 port.
+
+```powershell
+python tools/serial_camera.py COM5
+```
+
+The test opens Camera, checks for changing frames, verifies JPEG encoding in all four orientations and reopens the app twice. It checks JPEGs in memory and leaves the card untouched. For a manual test, use `app.start Camera`, `camera.status`, `camera.rotate`, `camera.check` and `app.close`. Check the shutter and gallery separately on the device.
+
 ## ESP32-C6
+
+Camera works with the factory C6 firmware. Factory ESP-Hosted 2.3.0 lacks the ELMA-IoT BLE joypad extension. To use that controller feature, install the project’s C6 build using its separate UART.
 
 The ESP32-C6 provides hosted Wi-Fi and BLE over SDIO, plus native Zigbee support. Its three wireless features share the same 2.4 GHz radio. The C6 uses a different flash layout and a separate programming connection.
 

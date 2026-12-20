@@ -185,6 +185,10 @@ static LoRaMeshApp *s_loraMeshApp = nullptr;
 static SegaEmulator *s_segaApp = nullptr;
 #endif
 
+#if CONFIG_JC4880_APP_CAMERA
+static Camera *s_cameraApp = nullptr;
+#endif
+
 static AppSettings *s_settingsApp = nullptr;
 static bool s_crashReportUploadInFlight = false;
 static bool s_tapSoundEnabled = true;
@@ -1391,6 +1395,9 @@ static void print_serial_command_help(void)
     printf("[serial]   app.start <app name>\r\n");
     printf("[serial]   app.close\r\n");
     printf("[serial]   sd.status\r\n");
+#if CONFIG_JC4880_APP_CAMERA
+    printf("[serial]   camera.status | camera.check | camera.rotate\r\n");
+#endif
 #if CONFIG_JC4880_APP_MUSIC_PLAYER
     printf("[serial]   music.status | music.play <track number> | music.pause | music.resume\r\n");
 #endif
@@ -1530,6 +1537,18 @@ static void handle_serial_command(const std::string &raw_command)
                    (int)audio_player_get_state());
         } else {
             printf("[music] open Music Player first\r\n");
+        }
+        bsp_display_unlock();
+        return;
+    }
+#endif
+#if CONFIG_JC4880_APP_CAMERA
+    if (command == "camera.status" || command == "camera.check" || command == "camera.rotate") {
+        bsp_display_lock(0);
+        if (s_cameraApp && s_phone && s_phone->getManager().getActiveApp() == s_cameraApp) {
+            s_cameraApp->diagnostic(command.c_str());
+        } else {
+            printf("[camera] inactive\r\n");
         }
         bsp_display_unlock();
         return;
@@ -3146,6 +3165,9 @@ extern "C" void app_main(void)
 
 #if CONFIG_JC4880_APP_IMAGE_VIEWER
     s_imageDisplayApp = install_app_or_delete(*phone, new AppImageDisplay(), "image viewer");
+#endif
+#if CONFIG_JC4880_APP_CAMERA
+    s_cameraApp = install_app_or_delete(*phone, new Camera(), "camera");
 #endif
 
 #if CONFIG_JC4880_APP_FILE_MANAGER

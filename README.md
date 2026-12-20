@@ -33,6 +33,7 @@ The C6 uses ESP-Hosted 2.12.3. Use the [C6 instructions](docs/hardware.md#esp32-
 
 ## What changed
 
+- The 1.5.5 source build adds [Camera](docs/hardware.md#camera) for the OV02C10 board. Preview works without a card. The shutter saves a 720p JPEG to the Image gallery on microSD.
 - Music Player skips embedded MP3 cover art before decoding, buffers playback and avoids rewriting the playlist during song starts. See [Music Player checks](docs/hardware.md#music-player).
 - Version 1.5.4 fixes the blank split-screen demo in Sonic the Hedgehog 2. The SEGA emulator uses buffered audio to pace gameplay and keeps generating sound while the display catches up. See [SEGA playback checks](docs/hardware.md#sega-playback).
 - Version 1.5.2 verifies the E22-400T22S configuration at startup and receives messages split across radio packets. Delivery receipts preserve earlier chat history. See the [two-board LoRa test](docs/hardware.md#lora-mesh).
@@ -49,7 +50,7 @@ The C6 uses ESP-Hosted 2.12.3. Use the [C6 instructions](docs/hardware.md#esp32-
 | Area | Included features |
 | --- | --- |
 | Connectivity | Wi-Fi client and access point, BLE controller, MQTT, web server, LoRa Mesh, RS-485 HMI |
-| Media | Music Player, Internet Radio, AAC Recorder, Image Viewer, Files, E-Reader |
+| Media | Music Player, Internet Radio, AAC Recorder, Camera, Image Viewer, Files, E-Reader |
 | Device | Settings, hardware history, display rotation, IMU calibration, audio levels, Calculator |
 | Games | Labyrinth and SEGA emulator with local or BLE controller support |
 
@@ -75,7 +76,7 @@ Use `idf.py menuconfig` → **JC4880 Modular Configuration** for launcher and fe
 idf.py -B build-media -D SDKCONFIG=sdkconfig.media -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.media" build
 ```
 
-To build the coprocessor, run `idf.py build` inside `coprocessor_c6/`. Its output is `build/network_adapter.bin`. From the repository root, run `./tools/package_current_release.ps1` after building both targets. Packages go into `release/v1.5.4/`.
+To build the coprocessor, run `idf.py build` inside `coprocessor_c6/`. Its output is `build/network_adapter.bin`. From the repository root, run `./tools/package_current_release.ps1` after building both targets. Use `./tools/package_current_release.ps1 -P4Only` to package just the P4. Packages go into `release/v1.5.5/`.
 
 ### Boot animation
 
@@ -89,7 +90,7 @@ To replace the animation, supply your own 66 opaque 384 × 384 PNG renders on a 
 
 ### USB diagnostics
 
-Open the serial console at 115200 baud. Use `help`, `display.status`, `app.list`, `web.status`, `radio.status`, `recorder.status`, `rs485.status` or `lora.status`. The [smoke test](tools/serial_smoke.py) checks boot and read-only status responses. Serial logs can contain network names and device identifiers. Keep raw captures private.
+Open the serial console at 115200 baud. Use `help`, `display.status`, `app.list`, `web.status`, `radio.status`, `camera.status`, `recorder.status`, `rs485.status` or `lora.status`. The [smoke test](tools/serial_smoke.py) checks boot and read-only status responses. Serial logs can contain network names and device identifiers. Keep raw captures private.
 
 To reproduce the storage checks, start at the launcher with no card, close any serial monitor and run the first command below. Insert a FAT32 card before running the second command. The [app test](tools/serial_apps.py) uses pyserial, opens and closes each installed app on the display task and checks the active app, uptime and SDMMC slots. It takes control of the screen during the test.
 

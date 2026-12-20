@@ -7,14 +7,16 @@
 
 #define USE_LORA_E22_400M22S 1
 #define USE_ETHERNET_RMII 0
+// The on-board OV02C10 uses dedicated CSI lanes and the shared SDA7/SCL8.
+// It does not claim an external clock, reset, or power-down GPIO on JP1.
+#if CONFIG_JC4880_APP_CAMERA
+#define USE_CSI_CAMERA 1
+#else
 #define USE_CSI_CAMERA 0
+#endif
 
 #if USE_LORA_E22_400M22S && USE_ETHERNET_RMII
 #error "E22-400M22S LoRa cannot share GPIO ownership with Ethernet RMII"
-#endif
-
-#if USE_LORA_E22_400M22S && USE_CSI_CAMERA
-#error "E22-400M22S LoRa cannot share GPIO ownership with CSI camera"
 #endif
 
 #if USE_LORA_E22_400M22S && defined(CONFIG_ETH_ENABLED) && CONFIG_ETH_ENABLED

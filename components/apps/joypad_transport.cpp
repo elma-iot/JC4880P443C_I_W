@@ -29,7 +29,6 @@ constexpr TickType_t kDisconnectedDelay = pdMS_TO_TICKS(2000);
 std::atomic<bool> s_initialized{false};
 std::atomic<bool> s_configDirty{true};
 std::atomic<bool> s_callbackRegistered{false};
-std::atomic<bool> s_initialSyncSent{false};
 std::atomic<bool> s_transportUp{false};
 std::atomic<uint32_t> s_lastLoggedRawMask{UINT32_MAX};
 std::atomic<int> s_lastLoggedFlags{-1};
@@ -80,13 +79,11 @@ void on_hosted_event(void *arg, esp_event_base_t event_base, int32_t event_id, v
 
     if (event_id == ESP_HOSTED_EVENT_TRANSPORT_UP) {
         s_transportUp.store(true);
-        s_initialSyncSent.store(false);
         s_configDirty.store(true);
         ESP_LOGI(kTag, "Hosted transport is up");
     } else if ((event_id == ESP_HOSTED_EVENT_TRANSPORT_DOWN) ||
                (event_id == ESP_HOSTED_EVENT_TRANSPORT_FAILURE)) {
         s_transportUp.store(false);
-        s_initialSyncSent.store(false);
         s_configDirty.store(true);
         ESP_LOGW(kTag, "Hosted transport is down or failed");
     }
@@ -186,11 +183,11 @@ void on_joypad_report(uint32_t msg_id, const uint8_t *data, size_t data_len)
     }
 }
 
-bool send_config_to_coprocessor()
+esp_err_t send_config_to_coprocessor()
 {
     jc4880_joypad_config_t config = {};
     if (!jc4880_joypad_get_config(&config)) {
-        return false;
+        return ESP_ERR_INVALID_STATE;
     }
 
     jc4880_joypad_config_msg_t message = {};
@@ -210,12 +207,13 @@ bool send_config_to_coprocessor()
     const esp_err_t err = esp_hosted_send_custom_data(JC4880_JOYPAD_MSG_CONFIG,
                                                       reinterpret_cast<const uint8_t *>(&message),
                                                       sizeof(message));
-    if (err != ESP_OK) {
+    if (err == ESP_ERR_NOT_SUPPORTED) {
+        ESP_LOGW(kTag, "This C6 firmware lacks BLE joypad support. Install the ELMA-IoT C6 build to use it.");
+    } else if (err != ESP_OK) {
         ESP_LOGW(kTag, "Failed to push joypad config to ESP32-C6: %s", esp_err_to_name(err));
-        return false;
     }
 
-    return true;
+    return err;
 }
 
 void joypad_transport_task(void *arg)
@@ -229,7 +227,6 @@ void joypad_transport_task(void *arg)
         const bool previous_transport_up = s_transportUp.exchange(transport_up);
         if (transport_up != previous_transport_up) {
             ESP_LOGI(kTag, "Observed hosted transport state: %s", transport_up ? "up" : "down");
-            s_initialSyncSent.store(false);
             s_configDirty.store(true);
         }
 
@@ -244,12 +241,12 @@ void joypad_transport_task(void *arg)
             ESP_LOGI(kTag, "Registered joypad report callback");
         }
 
-        if (transport_up && (s_configDirty.exchange(false) || !s_initialSyncSent.load())) {
-            if (send_config_to_coprocessor()) {
-                s_initialSyncSent.store(true);
-            } else {
+        if (transport_up && s_configDirty.exchange(false)) {
+            // Factory C6 firmware lacks the custom joypad RPC. Only try it
+            // again after a settings change or a hosted transport reconnect.
+            const esp_err_t err = send_config_to_coprocessor();
+            if (err != ESP_OK && err != ESP_ERR_NOT_SUPPORTED) {
                 s_configDirty.store(true);
-                s_initialSyncSent.store(false);
             }
         }
 

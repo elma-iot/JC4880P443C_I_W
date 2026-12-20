@@ -40,6 +40,14 @@ if(CONFIG_JC4880_APP_IMAGE_VIEWER)
     list(APPEND APPS_SRCS ${PROJECT_DIR}/managed_components/lvgl__lvgl/src/extra/libs/sjpg/tjpgd.c)
 endif()
 
+if(CONFIG_JC4880_APP_CAMERA)
+    # Exclude the old demo UI and AI pipelines. Use the bundled OV02C10
+    # register tables with the IDF CSI and ISP drivers directly.
+    set(OV02C10_DIR ${PROJECT_DIR}/components/espressif__esp_cam_sensor/sensors/ov02c10)
+    list(APPEND APPS_SRCS camera/Camera.cpp camera/CameraSensor.cpp
+         camera/CameraPhoto.cpp camera/assets/img_app_camera.c)
+endif()
+
 if(CONFIG_JC4880_APP_FILE_MANAGER)
     jc4880_append_app_sources(APPS_SRCS ${APPS_DIR}/file_manager)
 endif()
@@ -98,7 +106,12 @@ idf_component_register(
                  ${APPS_DIR}/sega_emulator/gwenesis/src/savestate
                  ${APPS_DIR}/sega_emulator/gwenesis/src/sound
                  ${APPS_DIR}/sega_emulator/gwenesis/src/vdp
+    PRIV_REQUIRES esp_driver_cam esp_driver_isp esp_driver_ppa
     REQUIRES lvgl__lvgl esp_adc esp_event esp_wifi esp_http_client esp_http_server json nvs_flash esp_driver_jpeg esp_mm esp-brookesia bsp_extra esp32_p4_function_ev_board espressif__esp_lcd_touch_gt911 espressif__adc_battery_estimation espressif__avi_player espressif__libjpeg-turbo espressif__esp_audio_codec app_update esp_partition esp-tls esp_hosted bt mdns mqtt driver led_strip mbedtls main)
+
+if(CONFIG_JC4880_APP_CAMERA)
+    target_include_directories(${COMPONENT_LIB} PRIVATE ${OV02C10_DIR}/include ${OV02C10_DIR}/private_include)
+endif()
 
 target_compile_options(
     ${COMPONENT_LIB}

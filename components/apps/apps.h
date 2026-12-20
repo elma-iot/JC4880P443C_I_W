@@ -12,6 +12,10 @@
 #include "calculator/Calculator.hpp"
 #endif
 
+#if CONFIG_JC4880_APP_CAMERA
+#include "camera/Camera.hpp"
+#endif
+
 #if CONFIG_JC4880_APP_IMAGE_VIEWER
 #include "image_display/ImageDisplay.hpp"
 #endif

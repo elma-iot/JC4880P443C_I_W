@@ -1548,7 +1548,7 @@ void ESP_Brookesia_PhoneManager::onQuickAccessVolumeSliderEventCallback(lv_event
 
     manager->refreshQuickAccessVolumePanel();
 
-    if ((event_code == LV_EVENT_RELEASED) && (slider != manager->_quick_access_mic_gain_slider)) {
+    if ((event_code == LV_EVENT_RELEASED) && (slider == manager->_quick_access_system_volume_slider)) {
         bsp_extra_audio_play_system_notification();
     }
 }

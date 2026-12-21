@@ -3547,7 +3547,6 @@ bool SegaEmulator::setupAudio(int sampleRate)
         return false;
     }
 
-    bsp_extra_codec_volume_set(60, nullptr);
     bsp_extra_codec_mute_set(false);
     return true;
 }

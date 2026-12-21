@@ -8436,6 +8436,12 @@ void AppSettings::onScreenLoadEventCallback( lv_event_t * e)
         app->refreshJoypadUi();
     }
 
+    #if CONFIG_JC4880_FEATURE_AUDIO
+    if (app->_screen_index == UI_VOLUME_SETTING_INDEX) {
+        app->refreshAudioUi();
+    }
+    #endif
+
     #if APP_SETTINGS_FEATURE_IMU
     if (app->_screen_index == UI_IMU_SETTING_INDEX) {
         app->refreshImuUi();

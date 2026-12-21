@@ -108,6 +108,9 @@ esp_err_t bsp_extra_audio_system_volume_set(int volume);
  */
 int bsp_extra_audio_system_volume_get(void);
 
+/** Report software gains, codec level and tone frame counters over USB. */
+void bsp_extra_audio_print_status(void);
+
 /**
  * @brief Set microphone gain level used by the recorder input path.
  *

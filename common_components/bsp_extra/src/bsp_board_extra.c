@@ -5,6 +5,9 @@
  */
 
 #include <stdint.h>
+#include <stdatomic.h>
+#include <sys/param.h>
+#include "audio_mix.h"
 #include <stdbool.h>
 #include <math.h>
 #include <string.h>
@@ -38,8 +41,8 @@ static esp_codec_dev_handle_t record_dev_handle;
 
 static bool _is_audio_init = false;
 static bool _is_player_init = false;
-static int _vloume_intensity = CODEC_DEFAULT_VOLUME;
-static int s_system_volume_intensity = CODEC_DEFAULT_VOLUME;
+static atomic_int s_media_volume = CODEC_DEFAULT_VOLUME;
+static atomic_int s_system_volume_intensity = CODEC_DEFAULT_VOLUME;
 static int s_mic_gain_level = 10;
 static bool s_codec_devices_open = false;
 
@@ -51,6 +54,7 @@ typedef struct {
 
 typedef struct {
     SemaphoreHandle_t mutex;
+    SemaphoreHandle_t writer;
     uint8_t *mix_buffer;
     size_t mix_buffer_size;
     uint32_t sample_rate;
@@ -63,7 +67,9 @@ typedef struct {
     float notification_phase;
     float notification_phase_step;
     float notification_amplitude;
-    int applied_output_volume;
+    int32_t last_media_gain;
+    uint32_t mixed_frames;
+    uint32_t standalone_frames;
 } audio_mix_state_t;
 
 static audio_mix_state_t s_audio_mix_state = {
@@ -80,7 +86,7 @@ static audio_mix_state_t s_audio_mix_state = {
     .notification_phase = 0.0f,
     .notification_phase_step = 0.0f,
     .notification_amplitude = 0.35f,
-    .applied_output_volume = -1,
+    .last_media_gain = -1,
 };
 
 static audio_player_cb_t audio_idle_callback = NULL;
@@ -305,27 +311,10 @@ static void audio_mix_unlock(void)
     }
 }
 
-static int audio_get_output_target_volume_locked(void)
-{
-    int target = _vloume_intensity;
-    if (s_audio_mix_state.notification_active) {
-        target = (target > s_system_volume_intensity) ? target : s_system_volume_intensity;
-    }
-    return audio_clamp_volume(target);
-}
-
-static esp_err_t audio_apply_output_volume_locked(void)
-{
-    const int target = audio_get_output_target_volume_locked();
-    if ((play_dev_handle == NULL) || (s_audio_mix_state.applied_output_volume == target)) {
-        s_audio_mix_state.applied_output_volume = target;
-        return ESP_OK;
-    }
-
-    ESP_RETURN_ON_ERROR(esp_codec_dev_set_out_vol(play_dev_handle, target), TAG, "Set Codec volume failed");
-    s_audio_mix_state.applied_output_volume = target;
-    return ESP_OK;
-}
+// The codec curve maps 93 to -3.5 dB. With this board's 3.3 V DAC / 5 V
+// amplifier compensation the ES8311 rounds that to 0 dB (REG32 = 0xBF).
+// Program this only when opening the output, never for a slider or tap.
+#define AUDIO_CODEC_REFERENCE_VOLUME 93
 
 static esp_err_t audio_recover_output_path(void)
 {
@@ -363,13 +352,7 @@ static esp_err_t audio_recover_output_path(void)
         return ret;
     }
 
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-        s_audio_mix_state.applied_output_volume = -1;
-        ret = audio_apply_output_volume_locked();
-        audio_mix_unlock();
-    }
-
-    return ret;
+    return esp_codec_dev_set_out_vol(play_dev_handle, AUDIO_CODEC_REFERENCE_VOLUME);
 }
 
 static uint8_t *audio_ensure_mix_buffer(size_t len)
@@ -389,17 +372,6 @@ static uint8_t *audio_ensure_mix_buffer(size_t len)
     s_audio_mix_state.mix_buffer = buffer;
     s_audio_mix_state.mix_buffer_size = len;
     return s_audio_mix_state.mix_buffer;
-}
-
-static inline int16_t audio_clip_sample(int32_t sample)
-{
-    if (sample > INT16_MAX) {
-        return INT16_MAX;
-    }
-    if (sample < INT16_MIN) {
-        return INT16_MIN;
-    }
-    return (int16_t)sample;
 }
 
 static inline int16_t audio_generate_notification_sample(uint32_t total_frames,
@@ -430,186 +402,144 @@ static esp_err_t audio_player_clock_set(uint32_t rate, uint32_t bits_cfg, i2s_sl
     return bsp_extra_codec_set_fs(rate, bits_cfg, ch);
 }
 
-static esp_err_t audio_player_write_with_mix(void *audio_buffer, size_t len, size_t *bytes_written, uint32_t timeout_ms)
+// Both paths use the same scratch buffer and hardware gain. The writer mutex
+// serializes the sole I2S sink. The UI never waits on I2S to change a slider
+// or start another tone.
+static esp_err_t audio_write_pcm(void *buffer, size_t len, size_t *written, uint32_t timeout_ms);
+
+static void audio_render_locked(const uint8_t *input, uint8_t *output, size_t frames,
+                                unsigned channels, unsigned bits)
 {
-    bool notification_active = false;
-    uint32_t notification_total_frames = 0;
-    uint32_t notification_remaining_frames = 0;
-    float notification_phase = 0.0f;
-    float notification_phase_step = 0.0f;
-    float notification_amplitude = 0.35f;
-    uint32_t bits_per_sample = CODEC_DEFAULT_BIT_WIDTH;
-    i2s_slot_mode_t channel_mode = CODEC_DEFAULT_CHANNEL;
-    int media_volume = _vloume_intensity;
-    int system_volume = s_system_volume_intensity;
-    int target_volume = media_volume;
-
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-        notification_active = s_audio_mix_state.notification_active;
-        notification_total_frames = s_audio_mix_state.notification_total_frames;
-        notification_remaining_frames = s_audio_mix_state.notification_remaining_frames;
-        notification_phase = s_audio_mix_state.notification_phase;
-        notification_phase_step = s_audio_mix_state.notification_phase_step;
-        notification_amplitude = s_audio_mix_state.notification_amplitude;
-        bits_per_sample = s_audio_mix_state.bits_per_sample;
-        channel_mode = s_audio_mix_state.channel_mode;
-        media_volume = _vloume_intensity;
-        system_volume = s_system_volume_intensity;
-        target_volume = audio_get_output_target_volume_locked();
-        audio_apply_output_volume_locked();
-        audio_mix_unlock();
-    }
-
-    if (!notification_active || (audio_buffer == NULL) || (len == 0) || (bits_per_sample != 16)) {
-        return bsp_extra_i2s_write(audio_buffer, len, bytes_written, timeout_ms);
-    }
-
-    uint8_t *mix_buffer = audio_ensure_mix_buffer(len);
-    if (mix_buffer == NULL) {
-        return bsp_extra_i2s_write(audio_buffer, len, bytes_written, timeout_ms);
-    }
-
-    const size_t channel_count = (channel_mode == I2S_SLOT_MODE_MONO) ? 1U : 2U;
-    const size_t frame_count = len / (sizeof(int16_t) * channel_count);
-    const int16_t *input = (const int16_t *)audio_buffer;
-    int16_t *output = (int16_t *)mix_buffer;
-
-    for (size_t frame_index = 0; frame_index < frame_count; ++frame_index) {
-        const int16_t notification_sample = audio_generate_notification_sample(notification_total_frames,
-                                                                               &notification_remaining_frames,
-                                                                               &notification_phase,
-                                                                               notification_phase_step,
-                                                                               notification_amplitude);
-        for (size_t channel_index = 0; channel_index < channel_count; ++channel_index) {
-            const size_t sample_index = frame_index * channel_count + channel_index;
-            int32_t mixed_sample = 0;
-            if (target_volume > 0) {
-                mixed_sample += ((int32_t)input[sample_index] * media_volume) / target_volume;
-                mixed_sample += ((int32_t)notification_sample * system_volume) / target_volume;
+    audio_mix_state_t *mix = &s_audio_mix_state;
+    const int32_t media = audio_media_gain(s_media_volume);
+    const int32_t system = audio_system_gain(s_system_volume_intensity);
+    // Smooth a live slider movement over up to 5 ms. Mute is immediate.
+    int32_t gain = mix->last_media_gain;
+    const int32_t ramp = (input && media && gain >= 0 && gain != media)
+                             ? (int32_t)MIN(frames, mix->sample_rate / 200U) : 0;
+    if (input) mix->last_media_gain = media;
+    const unsigned width = bits / 8;
+    for (size_t frame = 0; frame < frames; ++frame) {
+        if (frame < (size_t)ramp) {
+            gain += (media - gain) / (ramp - (int32_t)frame);
+        } else {
+            gain = media;
+        }
+        int16_t tone = 0;
+        if (mix->notification_remaining_frames) {
+            tone = audio_generate_notification_sample(mix->notification_total_frames,
+                                                       &mix->notification_remaining_frames,
+                                                       &mix->notification_phase,
+                                                       mix->notification_phase_step,
+                                                       mix->notification_amplitude);
+            if (input) ++mix->mixed_frames;
+            else ++mix->standalone_frames;
+        }
+        for (unsigned ch = 0; ch < channels; ++ch) {
+            // The player, recorder and emulator provide signed little-endian
+            // PCM. Packed 24-bit samples may be unaligned.
+            int32_t sample = 0;
+            if (input) {
+                sample = audio_load_pcm(input, bits);
+                input += width;
             }
-            output[sample_index] = audio_clip_sample(mixed_sample);
+            const int32_t value = audio_mix_sample(sample, tone, bits, gain, system);
+            audio_store_pcm(output, bits, value);
+            output += width;
         }
     }
+    mix->notification_active = mix->notification_remaining_frames != 0;
+}
 
-    const esp_err_t write_ret = bsp_extra_i2s_write(output, len, bytes_written, timeout_ms);
+// NULL input is reserved for the idle/paused notification task. Consume
+// samples before releasing the mixer lock so a tap during a blocking write
+// can never be overwritten by the previous tone's completion.
+static esp_err_t audio_write_mixed(const uint8_t *input, size_t len, size_t *written, uint32_t timeout_ms)
+{
+    if (written) *written = 0;
+    audio_mix_state_t *mix = &s_audio_mix_state;
+    if (!mix->writer) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(mix->writer, pdMS_TO_TICKS(1000)) != pdTRUE) return ESP_ERR_TIMEOUT;
 
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-        s_audio_mix_state.notification_remaining_frames = notification_remaining_frames;
-        s_audio_mix_state.notification_phase = notification_phase;
-        s_audio_mix_state.notification_active = notification_remaining_frames > 0;
-        audio_apply_output_volume_locked();
+    esp_err_t ret = ESP_OK;
+    size_t sent = 0;
+    do {
+        if (!audio_mix_lock(pdMS_TO_TICKS(1000))) {
+            ret = ESP_ERR_TIMEOUT;
+            break;
+        }
+        const unsigned bits = mix->bits_per_sample;
+        const unsigned channels = mix->channel_mode == I2S_SLOT_MODE_MONO ? 1 : 2;
+        const unsigned stride = channels * (bits / 8);
+        if ((bits != 16 && bits != 24 && bits != 32) || (input && len % stride)) {
+            audio_mix_unlock();
+            ret = ESP_ERR_INVALID_ARG;
+            break;
+        }
+        size_t frames;
+        if (input) {
+            frames = MIN((len - sent) / stride, 1152U);
+        } else {
+            if (!mix->notification_active || audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING) {
+                audio_mix_unlock();
+                break;
+            }
+            frames = MIN(mix->notification_remaining_frames, AUDIO_NOTIFICATION_CHUNK_FRAMES);
+        }
+        const size_t bytes = frames * stride;
+        uint8_t *buf = audio_ensure_mix_buffer(bytes);
+        if (!buf) {
+            audio_mix_unlock();
+            ret = ESP_ERR_NO_MEM;
+            break;
+        }
+        audio_render_locked(input ? input + sent : NULL, buf, frames, channels, bits);
         audio_mix_unlock();
-    }
 
-    return write_ret;
+        ret = audio_write_pcm(buf, bytes, NULL, timeout_ms);
+        if (ret != ESP_OK) break;
+        sent += bytes;
+    } while (input && sent < len);
+    xSemaphoreGive(mix->writer);
+    if (written) *written = sent;
+    return ret;
+}
+
+esp_err_t bsp_extra_i2s_write(void *audio_buffer, size_t len, size_t *bytes_written, uint32_t timeout_ms)
+{
+    if (!audio_buffer || !len) {
+        if (bytes_written) *bytes_written = 0;
+        return len ? ESP_ERR_INVALID_ARG : ESP_OK;
+    }
+    return audio_write_mixed(audio_buffer, len, bytes_written, timeout_ms);
 }
 
 static void audio_notification_output_task(void *arg)
 {
     (void)arg;
-
-    int16_t *buffer = (int16_t *)heap_caps_malloc(AUDIO_NOTIFICATION_CHUNK_FRAMES * 2 * sizeof(int16_t),
-                                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (buffer == NULL) {
-        if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
+    for (;;) {
+        size_t written = 0;
+        const esp_err_t ret = audio_write_mixed(NULL, 0, &written, 1000);
+        // Recheck under lock in case another tap arrived during the last write.
+        if (!audio_mix_lock(portMAX_DELAY)) break;
+        const bool done = ret != ESP_OK || !s_audio_mix_state.notification_active ||
+                          audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING;
+        if (done) {
             s_audio_mix_state.notification_direct_task_running = false;
-            audio_mix_unlock();
+            if (ret != ESP_OK) {
+                s_audio_mix_state.notification_active = false;
+                s_audio_mix_state.notification_remaining_frames = 0;
+            }
         }
-        vTaskDelete(NULL);
-        return;
-    }
-
-    while (true) {
-        if (audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING) {
-            break;
-        }
-
-        uint32_t total_frames = 0;
-        uint32_t remaining_frames = 0;
-        float phase = 0.0f;
-        float phase_step = 0.0f;
-        float amplitude = 0.35f;
-        int system_volume = CODEC_DEFAULT_VOLUME;
-
-        if (!audio_mix_lock(pdMS_TO_TICKS(1000))) {
-            break;
-        }
-
-        if (!s_audio_mix_state.notification_active || (s_audio_mix_state.notification_remaining_frames == 0)) {
-            s_audio_mix_state.notification_direct_task_running = false;
-            audio_apply_output_volume_locked();
-            audio_mix_unlock();
-            break;
-        }
-
-        total_frames = s_audio_mix_state.notification_total_frames;
-        remaining_frames = s_audio_mix_state.notification_remaining_frames;
-        phase = s_audio_mix_state.notification_phase;
-        phase_step = s_audio_mix_state.notification_phase_step;
-        amplitude = s_audio_mix_state.notification_amplitude;
-        system_volume = s_system_volume_intensity;
-        audio_apply_output_volume_locked();
         audio_mix_unlock();
-
-        const size_t frames_to_write = (remaining_frames > AUDIO_NOTIFICATION_CHUNK_FRAMES)
-                                           ? AUDIO_NOTIFICATION_CHUNK_FRAMES
-                                           : remaining_frames;
-        for (size_t frame_index = 0; frame_index < frames_to_write; ++frame_index) {
-            const int16_t sample = audio_generate_notification_sample(total_frames,
-                                                                      &remaining_frames,
-                                                                      &phase,
-                                                                      phase_step,
-                                                                      amplitude);
-            buffer[(frame_index * 2) + 0] = sample;
-            buffer[(frame_index * 2) + 1] = sample;
-        }
-
-        size_t bytes_written = 0;
-        bsp_extra_i2s_write(buffer, frames_to_write * 2 * sizeof(int16_t), &bytes_written, 1000);
-
-        if (!audio_mix_lock(pdMS_TO_TICKS(1000))) {
-            break;
-        }
-        s_audio_mix_state.notification_remaining_frames = remaining_frames;
-        s_audio_mix_state.notification_phase = phase;
-        s_audio_mix_state.notification_active = remaining_frames > 0;
-        s_audio_mix_state.notification_direct_task_running = s_audio_mix_state.notification_active;
-        audio_apply_output_volume_locked();
-        audio_mix_unlock();
-    }
-
-    free(buffer);
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-        s_audio_mix_state.notification_direct_task_running = false;
-        audio_apply_output_volume_locked();
-        audio_mix_unlock();
+        if (done) break;
     }
     vTaskDelete(NULL);
 }
 
-/**************************************************************************************************
- *
- * Extra Board Function
- *
- **************************************************************************************************/
-
 static esp_err_t audio_mute_function(AUDIO_PLAYER_MUTE_SETTING setting)
 {
-    // Volume saved when muting and restored when unmuting. Restoring volume is necessary
-    // as es8311_set_voice_mute(true) results in voice volume (REG32) being set to zero.
-
-    bsp_extra_codec_mute_set(setting == AUDIO_PLAYER_MUTE ? true : false);
-
-    // restore the voice volume upon unmuting
-    if (setting == AUDIO_PLAYER_UNMUTE) {
-        if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-            s_audio_mix_state.applied_output_volume = -1;
-            audio_apply_output_volume_locked();
-            audio_mix_unlock();
-        }
-    }
-
-    return ESP_OK;
+    return bsp_extra_codec_mute_set(setting == AUDIO_PLAYER_MUTE);
 }
 
 static void audio_callback(audio_player_cb_ctx_t *ctx)
@@ -624,8 +554,7 @@ static void audio_callback(audio_player_cb_ctx_t *ctx)
         if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
             s_audio_mix_state.notification_active = false;
             s_audio_mix_state.notification_remaining_frames = 0;
-            s_audio_mix_state.notification_direct_task_running = false;
-            s_audio_mix_state.applied_output_volume = -1;
+            s_audio_mix_state.last_media_gain = -1;
             audio_mix_unlock();
         }
 
@@ -640,12 +569,6 @@ static void audio_callback(audio_player_cb_ctx_t *ctx)
             }
         } else {
             ESP_LOGW(TAG, "Failed to reinitialize codec after player event %d", (int)ctx->audio_event);
-        }
-
-        if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-            s_audio_mix_state.applied_output_volume = -1;
-            audio_apply_output_volume_locked();
-            audio_mix_unlock();
         }
     }
 
@@ -753,7 +676,7 @@ esp_err_t bsp_extra_i2s_read(void *audio_buffer, size_t len, size_t *bytes_read,
     return ret;
 }
 
-esp_err_t bsp_extra_i2s_write(void *audio_buffer, size_t len, size_t *bytes_written, uint32_t timeout_ms)
+static esp_err_t audio_write_pcm(void *audio_buffer, size_t len, size_t *bytes_written, uint32_t timeout_ms)
 {
     const uint32_t start_ms = esp_log_timestamp();
     esp_err_t ret = esp_codec_dev_write(play_dev_handle, audio_buffer, len);
@@ -854,9 +777,11 @@ esp_err_t bsp_extra_codec_set_fs(uint32_t rate, uint32_t bits_cfg, i2s_slot_mode
         s_audio_mix_state.sample_rate = rate;
         s_audio_mix_state.bits_per_sample = bits_cfg;
         s_audio_mix_state.channel_mode = ch;
-        // Reapply the selected volume to the reopened output on the next write.
-        s_audio_mix_state.applied_output_volume = -1;
+        s_audio_mix_state.last_media_gain = -1;
         audio_mix_unlock();
+    }
+    if (ret == ESP_OK && play_dev_handle) {
+        ret = esp_codec_dev_set_out_vol(play_dev_handle, AUDIO_CODEC_REFERENCE_VOLUME);
     }
     s_codec_devices_open = (ret == ESP_OK);
 
@@ -907,6 +832,9 @@ esp_err_t bsp_extra_codec_set_fs_play(uint32_t rate, uint32_t bits_cfg, i2s_slot
         audio_mix_unlock();
     }
 
+    if (ret == ESP_OK && play_dev_handle) {
+        ret = esp_codec_dev_set_out_vol(play_dev_handle, AUDIO_CODEC_REFERENCE_VOLUME);
+    }
     s_codec_devices_open = (ret == ESP_OK);
 
     ESP_LOGI(TAG,"ret = 0x%x , %s",ret,strerror(ret));
@@ -918,43 +846,45 @@ esp_err_t bsp_extra_codec_volume_set(int volume, int *volume_set)
     ESP_RETURN_ON_ERROR(bsp_extra_audio_media_volume_set(volume), TAG, "Set media volume failed");
 
     if (volume_set != NULL) {
-        *volume_set = _vloume_intensity;
+        *volume_set = s_media_volume;
     }
 
-    ESP_LOGI(TAG, "Setting volume: %d", _vloume_intensity);
+    ESP_LOGI(TAG, "Setting volume: %d", s_media_volume);
 
     return ESP_OK;
 }
 
 esp_err_t bsp_extra_audio_media_volume_set(int volume)
 {
-    _vloume_intensity = audio_clamp_volume(volume);
-
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-        s_audio_mix_state.applied_output_volume = -1;
-        audio_apply_output_volume_locked();
-        audio_mix_unlock();
-    }
-
+    s_media_volume = audio_clamp_volume(volume);
     return ESP_OK;
 }
 
 int bsp_extra_audio_media_volume_get(void)
 {
-    return _vloume_intensity;
+    return s_media_volume;
 }
 
 esp_err_t bsp_extra_audio_system_volume_set(int volume)
 {
     s_system_volume_intensity = audio_clamp_volume(volume);
-
-    if (audio_mix_lock(pdMS_TO_TICKS(1000))) {
-        s_audio_mix_state.applied_output_volume = -1;
-        audio_apply_output_volume_locked();
-        audio_mix_unlock();
-    }
-
     return ESP_OK;
+}
+
+void bsp_extra_audio_print_status(void)
+{
+    if (!audio_mix_lock(pdMS_TO_TICKS(1000))) return;
+    const int media = s_media_volume;
+    const int system = s_system_volume_intensity;
+    const uint32_t mixed = s_audio_mix_state.mixed_frames;
+    const uint32_t standalone = s_audio_mix_state.standalone_frames;
+    const int32_t gain = s_audio_mix_state.last_media_gain;
+    int codec = -1;
+    if (s_codec_devices_open && play_dev_handle) esp_codec_dev_get_out_vol(play_dev_handle, &codec);
+    audio_mix_unlock();
+    printf("[audio] media=%d system=%d codec=%d media_q15=%ld system_q15=%ld mixed=%lu standalone=%lu\r\n",
+           media, system, codec, (long)gain, (long)audio_system_gain(system),
+           (unsigned long)mixed, (unsigned long)standalone);
 }
 
 int bsp_extra_audio_system_volume_get(void)
@@ -980,23 +910,17 @@ int bsp_extra_audio_mic_gain_get_level(void)
 
 esp_err_t bsp_extra_audio_play_system_sound(bsp_extra_audio_system_sound_t sound)
 {
+    if (!s_system_volume_intensity) return ESP_OK;
     const audio_notification_profile_t profile = audio_get_notification_profile(sound);
-    const audio_player_state_t player_state = audio_player_get_state();
-    const bool media_playing = (player_state == AUDIO_PLAYER_STATE_PLAYING);
-    if (!media_playing) {
+    if (audio_player_get_state() != AUDIO_PLAYER_STATE_PLAYING) {
         ESP_RETURN_ON_ERROR(bsp_extra_codec_init(), TAG, "speaker codec init failed");
-        uint32_t rate = CODEC_DEFAULT_SAMPLE_RATE;
-        if (player_state == AUDIO_PLAYER_STATE_PAUSE) {
-            // Resume continues decoding without another clock callback.
-            if (!audio_mix_lock(pdMS_TO_TICKS(1000))) {
-                return ESP_ERR_TIMEOUT;
-            }
-            rate = s_audio_mix_state.sample_rate;
-            audio_mix_unlock();
+        // Reuse an open format, including paused or non-player PCM. Changing
+        // the I2S clock for a tap would corrupt the next media buffer.
+        if (!s_codec_devices_open) {
+            ESP_RETURN_ON_ERROR(bsp_extra_codec_set_fs_play(CODEC_DEFAULT_SAMPLE_RATE, CODEC_DEFAULT_BIT_WIDTH,
+                                                            CODEC_DEFAULT_CHANNEL),
+                                TAG, "Failed to prepare codec output path for notification");
         }
-        ESP_RETURN_ON_ERROR(bsp_extra_codec_set_fs_play(rate, CODEC_DEFAULT_BIT_WIDTH, CODEC_DEFAULT_CHANNEL),
-                            TAG,
-                            "Failed to prepare codec output path for notification");
         ESP_RETURN_ON_ERROR(bsp_extra_codec_mute_set(false), TAG, "Failed to unmute codec output");
     }
 
@@ -1004,6 +928,7 @@ esp_err_t bsp_extra_audio_play_system_sound(bsp_extra_audio_system_sound_t sound
         return ESP_ERR_TIMEOUT;
     }
 
+    const bool media_playing = audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING;
     const uint32_t notification_rate = s_audio_mix_state.sample_rate;
     s_audio_mix_state.notification_total_frames = (notification_rate * (uint32_t)profile.duration_ms) / 1000U;
     s_audio_mix_state.notification_remaining_frames = s_audio_mix_state.notification_total_frames;
@@ -1019,8 +944,6 @@ esp_err_t bsp_extra_audio_play_system_sound(bsp_extra_audio_system_sound_t sound
         s_audio_mix_state.notification_direct_task_running = true;
     }
 
-    s_audio_mix_state.applied_output_volume = -1;
-    audio_apply_output_volume_locked();
     audio_mix_unlock();
 
     if (start_direct_task) {
@@ -1035,7 +958,6 @@ esp_err_t bsp_extra_audio_play_system_sound(bsp_extra_audio_system_sound_t sound
                 s_audio_mix_state.notification_direct_task_running = false;
                 s_audio_mix_state.notification_active = false;
                 s_audio_mix_state.notification_remaining_frames = 0;
-                audio_apply_output_volume_locked();
                 audio_mix_unlock();
             }
             return ESP_ERR_NO_MEM;
@@ -1047,7 +969,7 @@ esp_err_t bsp_extra_audio_play_system_sound(bsp_extra_audio_system_sound_t sound
 
 int bsp_extra_codec_volume_get(void)
 {
-    return _vloume_intensity;
+    return s_media_volume;
 }
 
 esp_err_t bsp_extra_codec_mute_set(bool enable)
@@ -1092,6 +1014,8 @@ esp_err_t bsp_extra_codec_init()
         return ESP_OK;
     }
 
+    if (!s_audio_mix_state.writer) s_audio_mix_state.writer = xSemaphoreCreateMutex();
+    if (!s_audio_mix_state.writer) return ESP_ERR_NO_MEM;
     play_dev_handle = bsp_audio_codec_speaker_init();
     ESP_RETURN_ON_FALSE(play_dev_handle != NULL, ESP_ERR_NO_MEM, TAG, "speaker codec init failed");
 
@@ -1141,12 +1065,13 @@ esp_err_t bsp_extra_player_init(void)
         return ESP_OK;
     }
 
-                audio_player_config_t config = { .mute_fn = audio_mute_function,
-                                                                                                                                                 .write_fn = audio_player_write_with_mix,
-                                                                                                                                                 .clk_set_fn = audio_player_clock_set,
-                                                                                                                                                 .priority = 5,
-                                                                                                                                                 .coreID = 1
-                                                                     };
+    audio_player_config_t config = {
+        .mute_fn = audio_mute_function,
+        .write_fn = bsp_extra_i2s_write,
+        .clk_set_fn = audio_player_clock_set,
+        .priority = 5,
+        .coreID = 1,
+    };
     ESP_RETURN_ON_ERROR(audio_player_new(config), TAG, "audio_player_init failed");
     audio_player_callback_register(audio_callback, NULL);
 

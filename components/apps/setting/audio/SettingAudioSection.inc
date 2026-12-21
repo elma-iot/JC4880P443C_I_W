@@ -122,6 +122,9 @@ void AppSettings::refreshAudioUi(void)
 #if !CONFIG_JC4880_FEATURE_AUDIO
     return;
 #endif
+    // Quick Access can change either channel while Settings is in the background.
+    _nvs_param_map[NVS_KEY_AUDIO_VOLUME] = bsp_extra_audio_media_volume_get();
+    _nvs_param_map[NVS_KEY_SYSTEM_AUDIO_VOLUME] = bsp_extra_audio_system_volume_get();
     lv_slider_set_value(ui_SliderPanelScreenSettingVolumeSwitch, _nvs_param_map[NVS_KEY_AUDIO_VOLUME], LV_ANIM_OFF);
     if (_audioSystemVolumeSlider != nullptr) {
         lv_slider_set_value(_audioSystemVolumeSlider, _nvs_param_map[NVS_KEY_SYSTEM_AUDIO_VOLUME], LV_ANIM_OFF);

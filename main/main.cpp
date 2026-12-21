@@ -1379,6 +1379,9 @@ static void print_serial_command_help(void)
     printf("[serial]   app.close\r\n");
     printf("[serial]   sd.status\r\n");
     printf("[serial]   sd.detail\r\n");
+#if CONFIG_JC4880_FEATURE_AUDIO
+    printf("[serial]   audio.status | audio.tap\r\n");
+#endif
 #if CONFIG_JC4880_APP_CAMERA
     printf("[serial]   camera.status | camera.check | camera.rotate\r\n");
 #endif
@@ -1482,6 +1485,17 @@ static void handle_serial_command(const std::string &raw_command)
         queue_serial_app_event("", true);
         return;
     }
+
+#if CONFIG_JC4880_FEATURE_AUDIO
+    if (command == "audio.status" || command == "audio.tap") {
+        if (command == "audio.tap") {
+            const esp_err_t result = bsp_extra_audio_play_system_notification();
+            if (result != ESP_OK) printf("[audio] tap failed %s\r\n", esp_err_to_name(result));
+        }
+        bsp_extra_audio_print_status();
+        return;
+    }
+#endif
 
 #if CONFIG_JC4880_APP_SEGA_EMULATOR
     if (command.rfind("sega.bench ", 0) == 0 || command == "sega.stop") {

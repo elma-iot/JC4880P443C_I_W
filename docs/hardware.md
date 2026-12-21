@@ -83,6 +83,20 @@ From the project root, run `python tools/joypad_layout/server.py` with Pillow in
 
 ![Joypad layout configurator](../User_Manual/webconfigurator.jpg)
 
+## Speaker volume
+
+**Media** sets playback volume for songs, radio, recordings and SEGA. **System Sounds** sets the volume of taps and alerts. Setting either slider to zero silences just that source. The Quick Access mute button still mutes both. Releasing the System Sounds slider previews a tone.
+
+The mixer scales the two sources separately before sending PCM samples to the speaker. The codec stays at its reference level while playing. The sliders use a quadratic curve and reserve enough room for music and the loudest built-in alert to play together.
+
+To check a tap during playback, run `audio.status`, `audio.tap` and `audio.status` again after a second on the USB console. The `mixed` frame counter should increase while `media_q15` and `codec` stay constant. With playback paused the `standalone` counter should increase instead. The codec value reports the driver's setting. These counters do not measure acoustic output.
+
+```powershell
+cmake -S tests/audio_mix -B build/audio_mix
+cmake --build build/audio_mix --config Release
+ctest --test-dir build/audio_mix -C Release --output-on-failure
+```
+
 ## Music Player
 
 Version 1.5.4 skips embedded ID3v2 pictures and other metadata before decoding MP3 audio. The player buffers decoded stereo samples ahead of the speaker and applies each track's sample rate to the codec. The current track is saved when Music Player closes. A power loss before closing can restore the previous selection. Free-format MP3 files without a declared bitrate are unsupported.

@@ -1,6 +1,7 @@
 
 set(srcs
     "audio_player.cpp"
+    "m4a_reader.cpp"
 )
 
 set(includes

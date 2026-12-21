@@ -73,6 +73,12 @@ typedef enum {
  */
 audio_player_state_t audio_player_get_state();
 
+/** Read during the ERROR callback. The returned string has static lifetime,
+ * or is NULL when there is no further diagnostic. Only file-specific errors
+ * should advance to the next track automatically. */
+const char *audio_player_get_error_message(void);
+bool audio_player_error_is_skippable(void);
+
 typedef enum {
     AUDIO_PLAYER_CALLBACK_EVENT_IDLE, /**< Player is idle, not playing audio */
     AUDIO_PLAYER_CALLBACK_EVENT_COMPLETED_PLAYING_NEXT, /**< Player is playing and playing a new audio file */

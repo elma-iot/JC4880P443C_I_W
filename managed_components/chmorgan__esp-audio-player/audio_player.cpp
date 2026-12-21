@@ -48,11 +48,26 @@
 
 #include "audio_wav.h"
 #include "audio_mp3.h"
+#include "m4a_reader.h"
 
 static const char *TAG = "audio";
 static constexpr size_t kMp3StreamBufferMultiplier = 12;
 static constexpr size_t kMp3StreamRefillThreshold = MAINBUF_SIZE * 3;
 static constexpr uint32_t kMp3PlaybackHeartbeatMs = 2000;
+
+// Owned by the audio task. The synchronous ERROR callback copies the reason
+// before the next playback request can reset it.
+static const char *playback_error;
+static bool skippable_error;
+
+static void set_playback_error(const char *reason, bool skippable = false)
+{
+    playback_error = reason;
+    skippable_error = skippable;
+}
+
+const char *audio_player_get_error_message(void) { return playback_error; }
+bool audio_player_error_is_skippable(void) { return skippable_error; }
 
 [[maybe_unused]] static void *audio_internal_malloc(size_t size, const char *label)
 {
@@ -523,12 +538,15 @@ static void simple_decoder_close(simple_decoder_instance_t *decoder)
     memset(decoder, 0, sizeof(*decoder));
 }
 
-static DECODE_STATUS decode_with_simple_decoder(audio_instance_t *i, FILE *fp, simple_decoder_instance_t *decoder)
+static DECODE_STATUS decode_with_simple_decoder(audio_instance_t *i, FILE *fp, simple_decoder_instance_t *decoder,
+                                                 M4aReader *m4a)
 {
     while (true) {
         if ((decoder->buffered_length == 0) && !decoder->eof_reached) {
-            size_t nread = fread(decoder->read_buffer, 1, decoder->read_buffer_size, fp);
-            if ((nread == 0) && ferror(fp)) {
+            size_t nread = m4a ? m4a->read(decoder->read_buffer, decoder->read_buffer_size)
+                               : fread(decoder->read_buffer, 1, decoder->read_buffer_size, fp);
+            if ((m4a && m4a->failed()) || ferror(fp)) {
+                set_playback_error("Could not read audio data. Check the storage device.");
                 ESP_LOGE(TAG, "simple decoder read failed");
                 return DECODE_STATUS_ERROR;
             }
@@ -557,16 +575,31 @@ static DECODE_STATUS decode_with_simple_decoder(audio_instance_t *i, FILE *fp, s
 
         esp_audio_err_t ret = esp_audio_simple_dec_process(decoder->handle, &raw, &out);
         if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
-            if (ensure_output_capacity(i, out.needed_size) != ESP_OK) {
+            if (out.needed_size <= i->output.samples_capacity || ensure_output_capacity(i, out.needed_size) != ESP_OK) {
+                set_playback_error("Unable to allocate the requested audio output buffer.");
                 return DECODE_STATUS_ERROR;
             }
             continue;
         }
         if (ret != ESP_AUDIO_ERR_OK) {
             ESP_LOGE(TAG, "simple decoder process failed: %d", ret);
+            if (ret == ESP_AUDIO_ERR_MEM_LACK) {
+                set_playback_error("Insufficient memory for audio decoding.");
+            } else if (ret == ESP_AUDIO_ERR_NOT_SUPPORT) {
+                set_playback_error(m4a ? "Unsupported M4A layout or audio codec." : "Unsupported audio codec.", true);
+            } else if (ret == ESP_AUDIO_ERR_HEADER_PARSE) {
+                set_playback_error("The audio header could not be parsed.", true);
+            } else {
+                set_playback_error("The decoder could not process this audio data.", true);
+            }
             return DECODE_STATUS_ERROR;
         }
 
+        if (!raw.consumed && !out.decoded_size && decoder->buffered_length) {
+            set_playback_error("The decoder stalled on an incomplete audio frame.", true);
+            ESP_LOGE(TAG, "simple decoder made no progress");
+            return DECODE_STATUS_ERROR;
+        }
         if (raw.consumed > decoder->buffered_length) {
             ESP_LOGE(TAG, "simple decoder consumed invalid byte count");
             return DECODE_STATUS_ERROR;
@@ -583,6 +616,7 @@ static DECODE_STATUS decode_with_simple_decoder(audio_instance_t *i, FILE *fp, s
             ret = esp_audio_simple_dec_get_info(decoder->handle, &info);
             if (ret != ESP_AUDIO_ERR_OK) {
                 ESP_LOGE(TAG, "simple decoder info unavailable: %d", ret);
+                set_playback_error("Cannot determine the audio format.", true);
                 return DECODE_STATUS_ERROR;
             }
 
@@ -590,8 +624,9 @@ static DECODE_STATUS decode_with_simple_decoder(audio_instance_t *i, FILE *fp, s
             i->output.fmt.bits_per_sample = info.bits_per_sample;
             i->output.fmt.channels = info.channel;
             size_t bytes_per_frame = (static_cast<size_t>(info.channel) * static_cast<size_t>(info.bits_per_sample)) / BITS_PER_BYTE;
-            if (bytes_per_frame == 0) {
+            if (!bytes_per_frame || !info.sample_rate || info.channel > 2 || out.decoded_size > out.len) {
                 ESP_LOGE(TAG, "simple decoder returned invalid frame format");
+                set_playback_error("Invalid sample rate, channel count or frame length.", true);
                 return DECODE_STATUS_ERROR;
             }
             i->output.frame_count = out.decoded_size / bytes_per_frame;
@@ -743,6 +778,8 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
     bool drain_output = false;
     simple_decoder_instance_t simple_decoder = {};
     bool simple_decoder_opened = false;
+    M4aReader m4a;
+    uint32_t pcm_frames = 0;
 
 #if defined(CONFIG_AUDIO_PLAYER_ENABLE_MP3)
     if((file_type == FILE_TYPE_UNKNOWN) && is_mp3(fp)) {
@@ -753,10 +790,14 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
     if (file_type == FILE_TYPE_MP3) {
         if (!mp3_prepare_file(fp)) {
             ESP_LOGW(TAG, "Cannot locate MP3 data after metadata");
+            if (!ferror(fp)) set_playback_error("Missing or invalid MP3 metadata.", true);
             return ESP_ERR_INVALID_ARG;
         }
         if (!i->mp3_decoder) i->mp3_decoder = MP3InitDecoder();
-        if (!i->mp3_decoder) return ESP_ERR_NO_MEM;
+        if (!i->mp3_decoder) {
+            set_playback_error("Insufficient memory for the MP3 decoder.");
+            return ESP_ERR_NO_MEM;
+        }
         ESP_LOGI(TAG, "MP3 audio offset=%ld", ftell(fp));
         i->mp3_data.bytes_in_data_buf = 0;
         i->mp3_data.read_ptr = i->mp3_data.data_buf;
@@ -783,9 +824,18 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
 
     if (file_type_uses_simple_decoder(file_type)) {
         LOGI_1("file using simple decoder type %d", static_cast<int>(file_type));
+        if (file_type == FILE_TYPE_M4A) {
+            if (!m4a.open(fp)) {
+                ESP_LOGE(TAG, "%s", m4a.error());
+                set_playback_error(m4a.error(), m4a.file_error());
+                return ESP_FAIL;
+            }
+            ESP_LOGI(TAG, "M4A metadata %s", m4a.reordered() ? "relocated in memory" : "already first");
+        }
         ret = simple_decoder_open(file_type, &simple_decoder);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "failed to open simple decoder for type %d", static_cast<int>(file_type));
+            set_playback_error("Unable to initialize the audio decoder.");
             goto clean_up;
         }
         simple_decoder_opened = true;
@@ -859,7 +909,7 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
         DECODE_STATUS decode_status = DECODE_STATUS_ERROR;
 
         if (file_type_uses_simple_decoder(file_type)) {
-            decode_status = decode_with_simple_decoder(i, fp, &simple_decoder);
+            decode_status = decode_with_simple_decoder(i, fp, &simple_decoder, file_type == FILE_TYPE_M4A ? &m4a : nullptr);
         } else switch(file_type) {
 #if defined(CONFIG_AUDIO_PLAYER_ENABLE_MP3)
             case FILE_TYPE_MP3:
@@ -883,6 +933,7 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
         if(decode_status == DECODE_STATUS_CONTINUE)
         {
             if (!i->output.frame_count) continue;
+            pcm_frames += i->output.frame_count;
             // if mono, convert to stereo as es8311 requires stereo input
             // even though it is mono output
             if(i->output.fmt.channels ==  1) {
@@ -910,7 +961,11 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
                 ret = i->config.clk_set_fn(i2s_format.sample_rate,
                             i2s_format.bits_per_sample,
                             channel_setting);
+                if (ret != ESP_OK) set_playback_error("Cannot configure the audio output for this sample rate.");
                 ESP_GOTO_ON_ERROR(ret, clean_up, TAG, "i2s_set_clk");
+                if (file_type == FILE_TYPE_M4A) {
+                    ESP_LOGI(TAG, "M4A output rate=%d channels=%u", i2s_format.sample_rate, (unsigned)i2s_format.channels);
+                }
                 if (file_type == FILE_TYPE_MP3) {
                     ESP_LOGI(TAG, "MP3 output rate=%d channels=%u", i2s_format.sample_rate, (unsigned)i2s_format.channels);
                     mp3_output.start();
@@ -938,9 +993,12 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
                 }
                 continue;
             }
-            i->config.write_fn(i->output.samples, bytes_to_write, &i2s_bytes_written, portMAX_DELAY);
-            if(bytes_to_write != i2s_bytes_written) {
+            ret = i->config.write_fn(i->output.samples, bytes_to_write, &i2s_bytes_written, portMAX_DELAY);
+            if (ret != ESP_OK || bytes_to_write != i2s_bytes_written) {
                 ESP_LOGE(TAG, "to write %d != written %d", bytes_to_write, i2s_bytes_written);
+                set_playback_error("The audio output stopped accepting samples.");
+                ret = ESP_FAIL;
+                goto clean_up;
             }
         } else if(decode_status == DECODE_STATUS_NO_DATA_CONTINUE)
         {
@@ -948,11 +1006,21 @@ static esp_err_t aplay_file(audio_instance_t *i, FILE *fp, const audio_player_ev
         } else { // DECODE_STATUS_DONE || DECODE_STATUS_ERROR
             drain_output = decode_status == DECODE_STATUS_DONE;
             if (decode_status == DECODE_STATUS_ERROR) ret = ESP_FAIL;
+            if (ferror(fp)) {
+                set_playback_error("Could not read the track. Check the storage device.");
+                ret = ESP_FAIL;
+            } else if (drain_output && !pcm_frames) {
+                set_playback_error("No decodable audio frames were found.", true);
+                ret = ESP_FAIL;
+            }
             break;
         }
     } while (true);
 
 clean_up:
+    if (file_type == FILE_TYPE_M4A) {
+        ESP_LOGI(TAG, "M4A PCM frames=%u eof=%d failed=%d", (unsigned)pcm_frames, drain_output, ret != ESP_OK);
+    }
 #if defined(CONFIG_AUDIO_PLAYER_ENABLE_MP3)
     if (file_type == FILE_TYPE_MP3) {
         if (!mp3_output.finish(drain_output)) ret = ESP_FAIL;
@@ -1242,6 +1310,7 @@ static void audio_task(void *pvParam)
             }
         }
 
+        set_playback_error(nullptr);
         i->config.mute_fn(AUDIO_PLAYER_UNMUTE);
         esp_err_t ret_val = ESP_OK;
         if (audio_event.source_type == AUDIO_PLAYER_SOURCE_MP3_STREAM) {

@@ -1383,7 +1383,7 @@ static void print_serial_command_help(void)
     printf("[serial]   camera.status | camera.check | camera.rotate\r\n");
 #endif
 #if CONFIG_JC4880_APP_MUSIC_PLAYER
-    printf("[serial]   music.status | music.play <track number> | music.pause | music.resume\r\n");
+    printf("[serial]   music.status | music.play <track number> | music.pause | music.resume | music.next | music.previous\r\n");
 #endif
 #if CONFIG_JC4880_APP_SEGA_EMULATOR
     printf("[serial]   sega.bench <game name filter> | sega.stop\r\n");
@@ -1497,6 +1497,7 @@ static void handle_serial_command(const std::string &raw_command)
 
 #if CONFIG_JC4880_APP_MUSIC_PLAYER
     if (command == "music.status" || command.rfind("music.play ", 0) == 0 ||
+        command == "music.next" || command == "music.previous" ||
         command == "music.pause" || command == "music.resume") {
         bsp_display_lock(0);
         auto *active = s_phone ? s_phone->getManager().getActiveApp() : nullptr;
@@ -1509,6 +1510,9 @@ static void handle_serial_command(const std::string &raw_command)
                 const unsigned long track = std::strtoul(number.c_str(), &end, 10);
                 ok = end && !*end && track > 0 && track <= count;
                 if (ok) _music_player_ui_play(track - 1);
+            } else if (command == "music.next" || command == "music.previous") {
+                ok = count > 0;
+                if (ok) _music_player_ui_album_next(command == "music.next");
             } else if (command == "music.pause") {
                 ok = _music_player_ui_has_active_session() && audio_player_get_state() == AUDIO_PLAYER_STATE_PLAYING;
                 if (ok) _music_player_ui_pause();

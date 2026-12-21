@@ -87,6 +87,10 @@ From the project root, run `python tools/joypad_layout/server.py` with Pillow in
 
 Version 1.5.4 skips embedded ID3v2 pictures and other metadata before decoding MP3 audio. The player buffers decoded stereo samples ahead of the speaker and applies each track's sample rate to the codec. The current track is saved when Music Player closes. A power loss before closing can restore the previous selection. Free-format MP3 files without a declared bitrate are unsupported.
 
+For seekable M4A files with a single media section (`mdat`) before the movie metadata (`moov`), Music Player reads up to 1 MiB of metadata into PSRAM, adjusts the chunk offsets and feeds it to the decoder first. The audio streams from the original file. This leaves the file on the card unchanged. Files that already have metadata first go directly to the decoder. This feature does not add new audio codecs or support for rearranging fragmented movies.
+
+Selecting an unplayable track directly shows the reason. During automatic advance, or when pressing Next or Previous while playing, the player skips unsupported or malformed tracks. After the first choice, including a shuffled choice, it tries neighboring entries in order for at most one pass. Storage, memory and audio output errors stop playback and show a message.
+
 To check playback, open **Music Player** with a populated playlist. Start a track with cover art, switch between 44.1 and 48 kHz files, pause, resume, and let a song finish. Listen for gaps at startup and verify that the next song plays at the correct speed. The USB console can run the same controls while the app is open. Track numbers start at 1.
 
 ```text
@@ -94,17 +98,23 @@ music.status
 music.play 1
 music.pause
 music.resume
-music.play 2
+music.next
+music.previous
 ```
 
 The console reports the local MP3 audio offset and output rate. At the end of each playback segment, `max_gap_ms` measures the longest interval between a completed audio write and the next write. A failed write sets `failed=1`. These measurements do not capture the speaker's sound.
 
-The native checks exercise the bundled Helix decoder with tagged files, split frames, truncated input and decoding errors.
+For M4A, check for `M4A metadata relocated in memory` or `M4A metadata already first`, followed by the output rate. The PCM summary reports the frame count, natural end of track (`eof=1`) and any failure.
+
+The native checks exercise the bundled Helix decoder and M4A reader. To check a local file that has its metadata at the end, add `-DM4A_SAMPLE="path/to/file.m4a"` to the M4A configure command. This optional test compares the media bytes in the virtual stream with the original file. Decoder playback requires the board.
 
 ```powershell
 cmake -S tests/music_mp3 -B build/music_mp3
 cmake --build build/music_mp3 --config Release
 ctest --test-dir build/music_mp3 -C Release --output-on-failure
+cmake -S tests/music_m4a -B build/music_m4a
+cmake --build build/music_m4a --config Release
+ctest --test-dir build/music_m4a -C Release --output-on-failure
 ```
 
 ## SEGA playback

@@ -73,12 +73,15 @@ static void download_click_event_cb(lv_event_t * e);
 static void favorite_click_event_cb(lv_event_t * e);
 static void timer_cb(lv_timer_t * t);
 static void track_load(uint32_t id);
+static void play_track(uint32_t id);
+static void resume_track(void);
 static void stop_start_anim_timer_cb(lv_timer_t * t);
 static void spectrum_end_cb(lv_anim_t * a);
 static void album_fade_anim_cb(void * var, int32_t v);
 static void music_player_event_cb(audio_player_cb_ctx_t *ctx);
 static void playback_event_timer_cb(lv_timer_t *timer);
-static void show_playback_error(bool unknown_format);
+static void dismiss_playback_error(void);
+static void show_playback_error(const char *reason, bool exhausted);
 static void playback_error_msgbox_event_cb(lv_event_t * e);
 static void start_spectrum_animation(uint32_t start_index);
 static void stop_playback_ui(bool paused_state);
@@ -132,9 +135,16 @@ static const uint16_t rnd_array[30] = {994, 285, 553, 11, 792, 707, 966, 641, 85
 static bool pause = false;
 static bool pause_exit = false;
 static bool closing = false;
-// Only this signal is shared with the audio task. LVGL owns the UI state.
-enum { PLAYBACK_OFF, PLAYBACK_STARTING, PLAYBACK_ACTIVE, PLAYBACK_ENDED, PLAYBACK_FAILED, PLAYBACK_UNSUPPORTED };
+// The audio task publishes a terminal signal and a static error string.
+// LVGL owns the UI and the remaining attempts in the current playlist pass.
+enum {
+    PLAYBACK_OFF, PLAYBACK_STARTING, PLAYBACK_ACTIVE, PLAYBACK_ENDED,
+    PLAYBACK_FAILED, PLAYBACK_FILE_FAILED, PLAYBACK_UNSUPPORTED
+};
 static atomic_int playback_signal = PLAYBACK_OFF;
+static _Atomic(const char *) playback_error_reason;
+static uint32_t continuous_attempts;
+static bool continuous_reverse;
 static lv_obj_t * playback_error_msgbox = NULL;
 static const lv_color_t toggle_inactive_color = LV_COLOR_MAKE(0x8a, 0x86, 0xb8);
 static const lv_color_t toggle_active_color = LV_COLOR_MAKE(0x5e, 0x72, 0xeb);
@@ -445,24 +455,46 @@ void _music_player_main_ui_close(void)
     favorite_obj = NULL;
     shuffle_bg_obj = NULL;
     cycle_bg_obj = NULL;
-    playback_error_msgbox = NULL;
+    dismiss_playback_error();
+}
+
+static void advance_track(music_library_track_step_t step)
+{
+    uint32_t next_track = 0;
+    if (!music_library_step_current_track(step, &next_track)) {
+        if (step == MUSIC_LIBRARY_TRACK_STEP_AUTOPLAY_NEXT) {
+            stop_playback_ui(false);
+        }
+        return;
+    }
+
+    if (!playing) {
+        track_load(next_track);
+        return;
+    }
+
+    // The library chooses the first track (including shuffle). If it fails,
+    // walk distinct neighbors at most once, respecting manual end stops.
+    const uint32_t count = _music_player_ui_get_track_count();
+    const bool wrap = step == MUSIC_LIBRARY_TRACK_STEP_AUTOPLAY_NEXT ||
+                      music_library_is_cycle_enabled() || music_library_is_shuffle_enabled();
+    continuous_reverse = step == MUSIC_LIBRARY_TRACK_STEP_PREVIOUS;
+    continuous_attempts = wrap ? count : (continuous_reverse ? next_track + 1 : count - next_track);
+    play_track(next_track);
 }
 
 void _music_player_ui_album_next(bool next)
 {
-    uint32_t next_track = 0;
-    if (!music_library_step_current_track(next ? MUSIC_LIBRARY_TRACK_STEP_NEXT : MUSIC_LIBRARY_TRACK_STEP_PREVIOUS, &next_track)) {
-        return;
-    }
-
-    if (playing) {
-        _music_player_ui_play(next_track);
-    } else {
-        track_load(next_track);
-    }
+    advance_track(next ? MUSIC_LIBRARY_TRACK_STEP_NEXT : MUSIC_LIBRARY_TRACK_STEP_PREVIOUS);
 }
 
 void _music_player_ui_play(uint32_t id)
+{
+    continuous_attempts = 0;
+    play_track(id);
+}
+
+static void play_track(uint32_t id)
 {
     const uint32_t trackCount = _music_player_ui_get_track_count();
     if ((trackCount == 0) || (id >= trackCount)) {
@@ -477,16 +509,23 @@ void _music_player_ui_play(uint32_t id)
 
     track_load(id);
 
-    _music_player_ui_resume();
+    resume_track();
 }
 
 void _music_player_ui_resume(void)
+{
+    continuous_attempts = 0;
+    resume_track();
+}
+
+static void resume_track(void)
 {
     if (_music_player_ui_get_track_count() == 0) {
         lv_obj_clear_state(play_obj, LV_STATE_CHECKED);
         return;
     }
 
+    dismiss_playback_error();
     start_spectrum_animation(spectrum_i_pause);
 
     lv_timer_resume(sec_counter_timer);
@@ -507,7 +546,7 @@ void _music_player_ui_resume(void)
         pause_exit = false;
         LV_LOG_USER("Music is not playing. Start playing.");
         if (!music_library_play(track_id)) {
-            stop_playback_ui(true);
+            show_playback_error(music_library_get_last_message(), false);
             return;
         }
     }
@@ -1372,7 +1411,8 @@ static void music_player_event_cb(audio_player_cb_ctx_t *ctx)
             signal = PLAYBACK_ENDED;
             break;
         case AUDIO_PLAYER_CALLBACK_EVENT_ERROR:
-            signal = PLAYBACK_FAILED;
+            atomic_store(&playback_error_reason, audio_player_get_error_message());
+            signal = audio_player_error_is_skippable() ? PLAYBACK_FILE_FAILED : PLAYBACK_FAILED;
             break;
         case AUDIO_PLAYER_CALLBACK_EVENT_UNKNOWN_FILE_TYPE:
             signal = PLAYBACK_UNSUPPORTED;
@@ -1391,47 +1431,63 @@ static void playback_event_timer_cb(lv_timer_t *timer)
         return;
     }
     const int signal = atomic_load(&playback_signal);
-    if (signal == PLAYBACK_FAILED || signal == PLAYBACK_UNSUPPORTED) {
-        show_playback_error(signal == PLAYBACK_UNSUPPORTED);
+    if (signal == PLAYBACK_FAILED || signal == PLAYBACK_FILE_FAILED || signal == PLAYBACK_UNSUPPORTED) {
+        const char *reason = signal == PLAYBACK_UNSUPPORTED
+                                 ? "Unrecognized audio format."
+                                 : atomic_load(&playback_error_reason);
+        // Only file-specific failures may advance the playlist. Device or
+        // output errors need attention and must not skip the whole library.
+        if (reason == NULL || reason[0] == '\0') {
+            show_playback_error("The player could not decode or output this track.", false);
+            return;
+        }
+        if (signal == PLAYBACK_FAILED) {
+            show_playback_error(reason, false);
+            return;
+        }
+        const uint32_t count = _music_player_ui_get_track_count();
+        if (continuous_attempts > 1 && count > 1 && track_id < count) {
+            --continuous_attempts;
+            ESP_LOGW("MusicPlayer", "Skipping track %u. %s", (unsigned)track_id + 1, reason);
+            const uint32_t next = continuous_reverse ? (track_id == 0 ? count - 1 : track_id - 1)
+                                                     : (track_id + 1) % count;
+            play_track(next);
+            return;
+        }
+        show_playback_error(reason, continuous_attempts != 0);
         return;
     }
-    if (signal != PLAYBACK_ENDED) {
-        return;
+    if (signal == PLAYBACK_ENDED) {
+        advance_track(MUSIC_LIBRARY_TRACK_STEP_AUTOPLAY_NEXT);
     }
-
-    uint32_t next_track = 0;
-    if (!music_library_step_current_track(MUSIC_LIBRARY_TRACK_STEP_AUTOPLAY_NEXT, &next_track)) {
-        stop_playback_ui(false);
-        return;
-    }
-
-    _music_player_ui_play(next_track);
 }
 
-static void show_playback_error(bool unknown_format)
+static void dismiss_playback_error(void)
 {
-    stop_playback_ui(true);
-
     if (playback_error_msgbox != NULL) {
         lv_msgbox_close_async(playback_error_msgbox);
         playback_error_msgbox = NULL;
     }
+}
+
+static void show_playback_error(const char *reason, bool exhausted)
+{
+    stop_playback_ui(audio_player_get_state() != AUDIO_PLAYER_STATE_IDLE);
+    dismiss_playback_error();
 
     const char *title = _music_player_ui_get_title(track_id);
     const char *path = music_library_get_path(track_id);
-    const char *reason = unknown_format
-                             ? "Unsupported or unrecognized audio format/container."
-                             : "Decoder failed while opening or reading this file. The file may be corrupt or use an unsupported codec variant.";
+    const char *heading = exhausted ? "No playable tracks left" : "Playback Failed";
+    ESP_LOGW("MusicPlayer", "%s (track %u). %s", heading, (unsigned)track_id + 1, reason);
 
     char message[768];
     snprintf(message, sizeof(message),
-             "Track: %s\n\nPath: %s\n\nReason: %s",
+             "%s\n\n%s\n\n%s", reason,
              (title != NULL) ? title : "Unknown",
-             (path != NULL) ? path : "Unavailable",
-             reason);
+             (path != NULL) ? path : "Unavailable");
 
     static const char *buttons[] = {"Close", ""};
-    playback_error_msgbox = lv_msgbox_create(NULL, "Playback Failed", message, buttons, false);
+    playback_error_msgbox = lv_msgbox_create(NULL, heading, message, buttons, false);
     lv_obj_set_width(playback_error_msgbox, LV_MIN(LV_HOR_RES - 24, 420));
     lv_obj_center(playback_error_msgbox);
     lv_obj_add_event_cb(playback_error_msgbox, playback_error_msgbox_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
@@ -1443,12 +1499,12 @@ static void playback_error_msgbox_event_cb(lv_event_t * e)
     lv_event_code_t code = lv_event_get_code(e);
     lv_obj_t * msgbox = lv_event_get_current_target(e);
 
-    if (code == LV_EVENT_VALUE_CHANGED) {
-        lv_msgbox_close_async(msgbox);
+    if (playback_error_msgbox != msgbox) {
         return;
     }
-
-    if ((code == LV_EVENT_DELETE) && (playback_error_msgbox == msgbox)) {
+    if (code == LV_EVENT_VALUE_CHANGED) {
+        dismiss_playback_error();
+    } else if (code == LV_EVENT_DELETE) {
         playback_error_msgbox = NULL;
     }
 }

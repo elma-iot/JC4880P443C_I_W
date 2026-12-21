@@ -19,7 +19,11 @@ The launcher checks the slot at startup and every few seconds. A readable FAT ca
 
 To format a card later, including one that already mounts, open **Settings → Hardware → SD Card Storage → Format SD Card**. If Settings is PIN protected, unlock it to format the card there. Stop recording, playback, games and the web server and wait for indexing, downloads and firmware updates to finish.
 
-Check the capacity, choose **Format...**, then **Erase and format**. The device checks the card identity and filesystem again before writing. Keep the card inserted and the power on until the result appears. A successful format creates one FAT partition (FAT32 on a 32 GB card) and remounts the card. This is a quick format and does not securely overwrite old data.
+Check the capacity, choose **Format...**, then **Erase and format**. The device checks the card identity and filesystem again before writing. Keep the card inserted and the power on until the result appears. This quick format creates one FAT partition and does not securely overwrite old data.
+
+The progress bar tracks the filesystem sectors written and read back. The last few percent cover remounting the card. **100%** means the same card mounted successfully. If verification fails, avoid storing files on that card until you have checked it with another reader.
+
+The read-only USB command `sd.detail` shows the detected card state, capacity, current dialog, progress and latest format result. You can use it while formatting.
 
 ## Camera
 

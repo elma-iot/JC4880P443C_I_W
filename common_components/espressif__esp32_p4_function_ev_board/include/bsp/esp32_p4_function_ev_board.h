@@ -245,7 +245,8 @@ bool bsp_sdcard_same_target(const bsp_sdcard_target_t *a, const bsp_sdcard_targe
 
 // Requires exclusive access and an explicitly confirmed probe snapshot.
 // Leaves the slot unmounted. No implicit format or write retries.
-esp_err_t bsp_sdcard_format(const bsp_sdcard_target_t *confirmed);
+typedef void (*bsp_sdcard_progress_cb_t)(uint32_t verified, uint32_t total);
+esp_err_t bsp_sdcard_format(const bsp_sdcard_target_t *confirmed, bsp_sdcard_progress_cb_t progress);
 
 /**
  * @brief Mount microSD card to virtual file system

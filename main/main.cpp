@@ -1378,6 +1378,7 @@ static void print_serial_command_help(void)
     printf("[serial]   app.start <app name>\r\n");
     printf("[serial]   app.close\r\n");
     printf("[serial]   sd.status\r\n");
+    printf("[serial]   sd.detail\r\n");
 #if CONFIG_JC4880_APP_CAMERA
     printf("[serial]   camera.status | camera.check | camera.rotate\r\n");
 #endif
@@ -1537,6 +1538,11 @@ static void handle_serial_command(const std::string &raw_command)
         return;
     }
 #endif
+    if (command == "sd.detail") {
+        print_sdcard_detail();
+        return;
+    }
+
     if (command == "sd.status") {
         std::lock_guard<std::mutex> lock(sdcardSlotMutex);
         sdmmc_host_state_t state = {};

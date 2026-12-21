@@ -20,7 +20,6 @@
 #include "esp_ldo_regulator.h"
 #include "esp_vfs_fat.h"
 #include "diskio_impl.h"
-#include "diskio_sdmmc.h"
 #include "sdmmc_cmd.h"
 #include "usb/usb_host.h"
 #include "sd_pwr_ctrl_by_on_chip_ldo.h"
@@ -250,6 +249,19 @@ bool bsp_sdcard_same_target(const bsp_sdcard_target_t *a, const bsp_sdcard_targe
 static sdmmc_card_t *s_probe_card;
 static bool s_probe_failed;
 
+// A private drive is read-only unless the confirmed, revalidated card is
+// inside f_mkfs. Read back each transfer, including backup sectors for
+// which FatFS itself doesn't check the write result.
+typedef struct {
+    BYTE *verify;
+    UINT buffer_size;
+    uint32_t total;
+    uint32_t verified;
+    esp_err_t error;
+    bsp_sdcard_progress_cb_t progress;
+} sd_format_io_t;
+static sd_format_io_t *s_format_io;
+
 static DSTATUS probe_status(BYTE drive)
 {
     if (sdmmc_get_status(s_probe_card) != ESP_OK) {
@@ -268,16 +280,99 @@ static DRESULT probe_read(BYTE drive, BYTE *data, DWORD sector, UINT count)
 
 static DRESULT probe_write(BYTE drive, const BYTE *data, DWORD sector, UINT count)
 {
-    return RES_WRPRT;
+    sd_format_io_t *io = s_format_io;
+    if (!io || !io->verify) {
+        return RES_WRPRT;
+    }
+    if (io->error != ESP_OK || s_probe_failed) {
+        return RES_ERROR;
+    }
+    if (count == 0 || count > io->buffer_size / 512) {
+        io->error = ESP_ERR_INVALID_SIZE;
+        return RES_PARERR;
+    }
+    if (io->total == 0) {
+        // The first write of a FAT/FAT32 quick format is the boot sector.
+        // Its BPB describes the two FATs and root directory. Include the
+        // MBR, VBR and, for FAT32, backup VBR and two FSInfo sectors.
+        const uint32_t fat16 = data[22] | ((uint32_t)data[23] << 8);
+        const uint32_t fat32 = data[36] | ((uint32_t)data[37] << 8) |
+                               ((uint32_t)data[38] << 16) | ((uint32_t)data[39] << 24);
+        const uint32_t root_entries = data[17] | ((uint32_t)data[18] << 8);
+        io->total = fat16 ? 2 + data[16] * fat16 + (root_entries + 15) / 16 :
+                            5 + data[16] * fat32 + data[13];
+    }
+    io->error = sdmmc_write_sectors(s_probe_card, data, sector, count);
+    if (io->error == ESP_OK) {
+        io->error = sdmmc_read_sectors(s_probe_card, io->verify, sector, count);
+        if (io->error == ESP_OK && memcmp(data, io->verify, count * 512) != 0) {
+            io->error = ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    if (io->error != ESP_OK) {
+        ESP_LOGE(TAG, "SD write/verify at sector %lu (%u blocks): %s",
+                 (unsigned long)sector, count, esp_err_to_name(io->error));
+        return RES_ERROR;
+    }
+    io->verified += count;
+    if (io->progress) {
+        io->progress(io->verified, io->total);
+    }
+    return RES_OK;
 }
 
 static DRESULT probe_ioctl(BYTE drive, BYTE cmd, void *data)
 {
-    if (cmd != GET_SECTOR_SIZE) {
-        return RES_PARERR;
+    switch (cmd) {
+        case GET_SECTOR_SIZE: *(WORD *)data = s_probe_card->csd.sector_size; return RES_OK;
+        case GET_SECTOR_COUNT: *(DWORD *)data = s_probe_card->csd.capacity; return RES_OK;
+        case GET_BLOCK_SIZE: *(DWORD *)data = 1; return RES_OK;
+        case CTRL_SYNC: return probe_status(drive) == 0 ? RES_OK : RES_ERROR;
+        default: return RES_PARERR; // No whole-volume erase/TRIM for a quick format.
     }
-    *(WORD *)data = s_probe_card->csd.sector_size;
-    return RES_OK;
+}
+
+static esp_err_t sdcard_create_fat(const char *drive)
+{
+    sd_format_io_t *io = s_format_io;
+    if (!io) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // Unaligned PSRAM buffers make SDMMC fall back to one sector per
+    // transaction. Allocate both DMA buffers before the first write.
+    BYTE *work = NULL;
+    // IDF FatFS clears FF_MAX_SS bytes while creating an MBR, even on
+    // media that use 512-byte sectors.
+    for (UINT size = 8192; size >= FF_MAX_SS; size /= 2) {
+        work = heap_caps_aligned_alloc(128, 2 * size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (work) {
+            io->buffer_size = size;
+            io->verify = work + size;
+            break;
+        }
+    }
+    if (!work) {
+        // The P4 can transfer cache-line-aligned buffers in external RAM.
+        io->buffer_size = 8192;
+        work = heap_caps_aligned_alloc(128, 2 * io->buffer_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!work) {
+            return ESP_ERR_NO_MEM;
+        }
+        io->verify = work + io->buffer_size;
+    }
+    const MKFS_PARM options = {.fmt = FM_FAT | FM_FAT32, .n_fat = 2};
+    const FRESULT res = f_mkfs(drive, &options, work, io->buffer_size);
+    io->verify = NULL;
+    free(work);
+    ESP_LOGI(TAG, "SD format FatFS=%d verified=%lu/%lu buffer=%u", (int)res,
+             (unsigned long)io->verified, (unsigned long)io->total, io->buffer_size);
+    if (io->error != ESP_OK) {
+        return io->error;
+    }
+    if (res == FR_WRITE_PROTECTED) {
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    return res == FR_OK && !s_probe_failed && io->verified > 0 ? ESP_OK : ESP_FAIL;
 }
 
 // IDF's normal mount reduces all FatFS errors to ESP_FAIL. Use a private,
@@ -300,16 +395,15 @@ static esp_err_t sdcard_check_filesystem(sdmmc_card_t *card, uint8_t profile,
     if (!fs) {
         return ESP_ERR_NO_MEM;
     }
-    static const ff_diskio_impl_t read_only = {
+    static const ff_diskio_impl_t private_drive = {
         .init = probe_status, .status = probe_status, .read = probe_read,
         .write = probe_write, .ioctl = probe_ioctl,
     };
     s_probe_card = card;
     s_probe_failed = false;
-    ff_diskio_register(pdrv, &read_only);
+    ff_diskio_register(pdrv, &private_drive);
     FRESULT result = f_mount(fs, drive, 1);
     f_mount(NULL, drive, 0);
-    s_probe_card = NULL;
     free(fs);
     ret = ESP_FAIL;
     if (!s_probe_failed && (result == FR_NO_FILESYSTEM || result == FR_OK) && sdmmc_get_status(card) == ESP_OK) {
@@ -321,20 +415,13 @@ static esp_err_t sdcard_check_filesystem(sdmmc_card_t *card, uint8_t profile,
         } else if (!bsp_sdcard_same_target(&current, confirmed)) {
             ret = ESP_ERR_INVALID_STATE;
         } else {
-            // Whole-card quick format. Let FatFS choose a cluster size and
-            // create the partition table. Keep two copies of the FAT.
-            const MKFS_PARM options = {.fmt = FM_FAT | FM_FAT32, .n_fat = 2};
-            void *work = malloc(4096);
-            if (work) {
-                ff_diskio_register_sdmmc(pdrv, card);
-                ret = f_mkfs(drive, &options, work, 4096) == FR_OK ? ESP_OK : ESP_FAIL;
-                free(work);
-            } else {
-                ret = ESP_ERR_NO_MEM;
-            }
+            ret = sdcard_create_fat(drive);
         }
+    } else if (confirmed) {
+        ESP_LOGW(TAG, "SD format pre-check failed: FatFS=%d read_fault=%d", (int)result, s_probe_failed);
     }
     ff_diskio_unregister(pdrv);
+    s_probe_card = NULL;
     return ret;
 }
 
@@ -344,7 +431,7 @@ static esp_err_t sdcard_try_profile(uint8_t profile, bsp_sdcard_target_t *detect
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = SDMMC_HOST_SLOT_0;
     host.deinit_p = sdcard_release_slot;
-    host.max_freq_khz = s_profiles[profile].max_freq_khz;
+    host.max_freq_khz = confirmed ? 10000 : s_profiles[profile].max_freq_khz;
 
     if (s_profiles[profile].use_ldo) {
         sd_pwr_ctrl_ldo_config_t ldo_config = {
@@ -428,7 +515,7 @@ esp_err_t bsp_sdcard_mount(void)
     return bsp_sdcard_probe(&unused);
 }
 
-esp_err_t bsp_sdcard_format(const bsp_sdcard_target_t *confirmed)
+esp_err_t bsp_sdcard_format(const bsp_sdcard_target_t *confirmed, bsp_sdcard_progress_cb_t progress)
 {
     if (!confirmed || !confirmed->sectors || confirmed->profile >= sizeof(s_profiles) / sizeof(s_profiles[0]) ||
         confirmed->mounted != s_sdcard_mounted) {
@@ -438,7 +525,11 @@ esp_err_t bsp_sdcard_format(const bsp_sdcard_target_t *confirmed)
     if (ret != ESP_OK) {
         return ret;
     }
-    return sdcard_try_profile(confirmed->profile, NULL, confirmed);
+    sd_format_io_t io = {.progress = progress};
+    s_format_io = &io;
+    ret = sdcard_try_profile(confirmed->profile, NULL, confirmed);
+    s_format_io = NULL;
+    return ret;
 }
 
 esp_err_t bsp_sdcard_unmount(void)
